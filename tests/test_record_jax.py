@@ -79,6 +79,7 @@ class Robertson:
     y0_ref, params_ref = (1.0, 0.0, 0.0), (0.04, 3.0e7, 1.0e4)
 
     def f_jax(self, t, y, p):
+        # Robertson (1966), Hairer-Wanner II, section IV.1; p = (0.04, 3e7, 1e4)
         r1, r2, r3 = p[0] * y[0], p[1] * y[1] * y[1], p[2] * y[1] * y[2]
         return jnp.array([-r1 + r3, r1 - r3 - r2, r2])
 

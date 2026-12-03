@@ -57,7 +57,7 @@ The main groups are:
 - **`test_standalone_import.py`** — regression that gradsolve imports and runs *standalone*: a
   fresh subprocess blocks any `examples` package in `sys.modules`, then still solves +
   differentiates an inline Problem against a closed form.
-- **`test_no_examples_import.py`** — a second standalone gate: with `examples` blocked,
+- **`test_no_examples_import.py`** — a second standalone check: with `examples` blocked,
   routes a **stiff** problem through gradsolve and asserts success + that no `examples.*`
   module ended up in `sys.modules`.
 - **`test_fjax_shape_contract.py`** — asserts the `Problem.f_jax` contract is

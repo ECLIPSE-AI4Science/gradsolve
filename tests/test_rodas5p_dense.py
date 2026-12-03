@@ -1,12 +1,14 @@
 """Rodas5P dense output — the method-specific continuous extension.
 
-Gates in this file are ordered so a transcription or conversion error fails early and
+The checks in this file are ordered so a transcription or conversion error fails early and
 specifically:
   1. shape + exact-value sentinels on the stored H;
   2. the two consistency invariants (H_stored @ d == 0 and sum(m) == 1) -- these are order
      conditions of the extension, not coincidences, and a wrong conversion breaks them;
   3. driver parity: our converted weights reproduce the stage vectors of a numpy reference
-     driver in the transformed (a, C) Rosenbrock formulation of Steinebach (2023);
+     driver written in the transformed (a, C) variables of Hairer & Wanner (1996), Sect. IV.7,
+     for the Rodas5P method of Steinebach (2023) (H weights: the values published by the author
+     with the method in the OrdinaryDiffEq.jl repository, Steinebach, 2023, p. 12);
   4. the endpoint identities b(1) == m and b(0) == 0, bitwise;
   5. exactness on a constant field (the direct consequence of invariant 2);
   6. observed order -- global (rate ~5) and local (interior rate ~5 => extension order 4,
@@ -29,7 +31,8 @@ from gradsolve.solvers.rodas5p_step import (  # noqa: F401  (H/HD reached via `r
     _A_STORED,  # (s, s) stored a, already transcribed -- no new numbers here
     _B_STORED,  # (s,) stored b = last a row + 1
     _C_STORED,  # (s, s) stored C, padded
-    _H_STORED,  # (3, s) stored dense-output weights H, as published
+    _H_STORED,  # (3, s) stored H: the values published by the author with the method in the
+    #             OrdinaryDiffEq.jl repository (Steinebach, 2023, p. 12)
     RODAS5P_C,  # (s,) stored abscissae
     RODAS5P_D,  # (s,) stored df/dt weights
     RODAS5P_GAMMA,  # (s, s) converted, lower, diagonal == gamma
@@ -112,43 +115,42 @@ def _parity_dfdt_np(t, y):
     return np.array([1.2 * np.cos(3.0 * t), -0.2 * np.sin(t)])
 
 
-def _ordinarydiffeq_stage_vectors(t, y, dt):
-    """A numpy reference driver in the transformed (a, C) Rosenbrock formulation of
-    Steinebach (2023), built from the already-transcribed a/C tableau (so this test
-    introduces no new numbers):
-        W = J - I/(dt*gamma);  dtC = C/dt;  dtd = dt*d
-        u_i           = uprev + sum_{j<i} a_ij * ks_j
-        linsolve_tmp  = f(t + c_i*dt, u_i) + dtd_i * dT + sum_{j<i} dtC_ij * ks_j
-        ks_i          = W \\ -linsolve_tmp
-    J and dT are the analytic Jacobian/time-derivative at the step start, matching what our
-    driver gets from jax.jacfwd to roundoff."""
-    n = y.shape[0]
-    W = _parity_jac_np(t, y) - np.eye(n) / (dt * RODAS5P_GAMMA_DIAG)
-    dT = _parity_dfdt_np(t, y)
-    ks = []
+def _reference_stage_vectors(t, y, dt):
+    """Stage vectors u_i of one Rodas5P step (Steinebach, 2023) from the stored a/C tableau, in the
+    transformed variables of Hairer & Wanner (1996), Sect. IV.7, written in numpy.
+
+    With u_i = sum_j Gamma_ij k_j, a = alpha Gamma^-1 and C = diag(Gamma^-1) - Gamma^-1, the step is
+
+        (I/(dt*gamma) - J) u_i = f(t + c_i*dt, y + sum_{j<i} a_ij u_j) + sum_{j<i} (C_ij/dt) u_j
+                                 + d_i*dt*f_t,
+        y1 = y + sum_i b_i u_i,
+
+    where J = df/dy and f_t = df/dt are taken at (t, y), c_i = alpha_i and d_i = gamma_i are the
+    row sums of alpha and Gamma (gamma_i including the diagonal), and b is the stored weight row.
+    Returns the (s, dim) array of the u_i."""
+    jac = _parity_jac_np(t, y)
+    f_t = _parity_dfdt_np(t, y)
+    lhs = np.eye(y.shape[0]) / (dt * RODAS5P_GAMMA_DIAG) - jac
+    u = np.zeros((_S, y.shape[0]))
     for i in range(_S):
-        u = y.copy()
-        for j in range(i):
-            u = u + _A_STORED[i, j] * ks[j]
-        lt = _parity_f_np(t + RODAS5P_C[i] * dt, u) + (dt * RODAS5P_D[i]) * dT
-        for j in range(i):
-            lt = lt + (_C_STORED[i, j] / dt) * ks[j]
-        ks.append(np.linalg.solve(W, -lt))
-    return np.array(ks)
+        y_i = y + _A_STORED[i, :i] @ u[:i]
+        rhs = (_parity_f_np(t + RODAS5P_C[i] * dt, y_i) + (_C_STORED[i, :i] / dt) @ u[:i]
+               + RODAS5P_D[i] * dt * f_t)
+        u[i] = np.linalg.solve(lhs, rhs)
+    return u
 
 
-def test_dense_conversion_matches_ordinarydiffeq_stage_vectors():
-    """u = Gamma @ k is the whole content of hd = H @ Gamma. Run a numpy reference driver in
-    the transformed (a, C) Rosenbrock formulation (W = J - I/(dt*gamma); dtC = C/dt;
-    dtd = dt*d; ks = W \\ -linsolve_tmp) from the already-transcribed a/C tableau, and check
-    its stage vectors against Gamma @ k from our alpha/Gamma driver on a nonlinear,
-    non-autonomous, stiff field (exercises alpha, Gamma and d at once).
-    Observed: 1.492e-16 absolute, 4.113e-15 relative."""
+def test_dense_conversion_matches_reference_stage_vectors():
+    """u = Gamma @ k is the whole content of hd = H @ Gamma. Check the stage vectors u_i of a
+    reference driver written from the transformed formulation of Hairer & Wanner (1996),
+    Sect. IV.7, in the stored a/C variables (_reference_stage_vectors), against Gamma @ k from
+    our alpha/Gamma driver on a nonlinear, non-autonomous, stiff field (exercises alpha, Gamma
+    and d at once). Observed: 1.684e-16 absolute, 4.642e-15 relative."""
     t, dt = 0.3, 0.02
     y = jnp.array([0.4, 0.6], dtype=jnp.float64)
     y_np = np.asarray(y)
 
-    ks = _ordinarydiffeq_stage_vectors(t, y_np, dt)
+    ks = _reference_stage_vectors(t, y_np, dt)
     k = np.stack([np.asarray(ki) for ki in _rodas5p_stages(_parity_f_jnp, t, y, dt, _P)])
     gamma_k = RODAS5P_GAMMA @ k
 
@@ -156,13 +158,13 @@ def test_dense_conversion_matches_ordinarydiffeq_stage_vectors():
     # (one stage vector is ~8e-9 here, and dividing by it would report pure roundoff as 1e-9).
     abs_err = float(np.abs(ks - gamma_k).max())
     rel_err = abs_err / float(np.abs(ks).max())
-    assert abs_err <= 1e-14, f"u == Gamma @ k broken: {abs_err:.3e} abs (expected ~1.5e-16)"
-    assert rel_err <= 1e-13, f"u == Gamma @ k broken: {rel_err:.3e} rel (expected ~4e-15)"
+    assert abs_err <= 1e-14, f"u == Gamma @ k broken: {abs_err:.3e} abs (expected ~1.7e-16)"
+    assert rel_err <= 1e-13, f"u == Gamma @ k broken: {rel_err:.3e} rel (expected ~5e-15)"
 
     # ...and the step output the two conventions build from those vectors agrees too.
-    y1_ode = y_np + _B_STORED @ ks
+    y1_ref = y_np + _B_STORED @ ks
     y1_ours = np.asarray(rodas5p_advance(_parity_f_jnp, t, y, dt, _P))
-    y1_err = float(np.abs(y1_ode - y1_ours).max())
+    y1_err = float(np.abs(y1_ref - y1_ours).max())
     assert y1_err <= 1e-14, f"y1 disagrees: {y1_err:.3e} (expected ~3e-16)"
 
 
@@ -201,7 +203,7 @@ def test_dense_bundle_agrees_with_the_weight_contract(theta):
     """rodas5p_dense_eval on the (y_l, y_r, D1, D2, D3) bundle and the contract form
     y_l + sum_i b_i(theta) k_i are the same polynomial written two ways -- the bundle pays the
     three D_r contractions once per step instead of once per requested time. They are welded
-    here so the fast form can never drift from the form the value gates pin. Not bitwise (the
+    here so the fast form can never drift from the form the value checks pin. Not bitwise (the
     factor orderings differ), but agreement is at roundoff."""
     t, dt = 0.3, 0.02
     y = jnp.array([0.4, 0.6], dtype=jnp.float64)
@@ -338,7 +340,7 @@ def test_dense_local_order_pins_extension_order_four():
         interior local error ~ O(h^(q+1)) -> measured rate -> 4.97-5.00 -> q = 4
     Assert the interior rate is in [4.6, 5.4] and strictly below the endpoint rate at the
     same refinement -- that asymmetry is the order-4 signature and is what justifies a
-    tolerance-referenced accuracy gate rather than a constant-factor one."""
+    tolerance-referenced accuracy criterion rather than a constant-factor one."""
     t0 = 0.4
     y0 = np.array([0.5, -0.3])
     y0_j = jnp.asarray(y0)

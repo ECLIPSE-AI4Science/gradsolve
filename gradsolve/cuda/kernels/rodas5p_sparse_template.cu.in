@@ -1,0 +1,1928 @@
+// gradsolve cuda_rodas5p — per-thread adaptive Rodas5P (Steinebach 2023, order 5(4), 8 stages)
+// with a static sparse LU, generated from a JAX right-hand side (codegen template).
+//
+// gradsolve/cuda/_rodas5p_codegen.py fills this file by plain string replacement. It inserts:
+// the scalar type and FFI element type; the dimension, parameter, table and slot-count macros;
+// the controller and tableau constants (repr-exact, single source gradsolve.solvers.rodas5p_step);
+// the generated pieces (right-hand side, Jacobian into LU slots, df/dt, and the static sparse
+// LU: add_diag, lu_factor, lu_solve, lu_matvec, lu_residual_ok, lu_pivots_ok);
+// the eight stage bodies of one attempted step; and the controller's error norm. The fill tokens
+// deliberately appear nowhere in these comments (multi-line content must not land in a // block).
+//
+// Method (stored a/C form, Hairer and Wanner II eq. 7.4'): with M = I/(h gamma) - J(t, y)
+// formed in the slot array and factored once per attempted step,
+//     M u_i = f(t + c_i h, y + sum_{j<i} a_ij u_j) + sum_{j<i} (C_ij / h) u_j + h d_i f_t(t, y)
+//     y_next = y + sum_i b_i u_i,   err = sum_i btilde_i u_i.
+// No J @ accum product is needed: a stage costs one f, vector combinations and one sparse solve.
+//
+// No-pivot LU safety. After lu_factor:
+//   GS_PIVOT_SCALED 1 (default): every pivot finite, nonzero and |U_kk| >= 1e-12 max_j |M_kj|
+//     (row scale from the unfactored M, lu_row_scale + lu_pivots_ok(v, rs));
+//   GS_PIVOT_SCALED 0: every pivot finite and nonzero only (lu_pivots_ok(v); cost diagnostic).
+// After EVERY stage solve, the solution is checked against a copy of the unfactored slots
+// 0 .. NNZ_M-1 (which hold all of M); GS_RESIDUAL_CHECK selects the residual test:
+//   1 componentwise (default, lu_residual_ok): |b_i - (M x)_i| <= 1e-8 (|b_i| + sum_j |M_ij x_j|)
+//   2 normwise: ||M x - b||_inf <= 1e-8 ||b||_inf
+//   0 off (cost diagnostic only).
+// The componentwise form is the default because the Boltzmann matrices are badly row-scaled: a
+// backward-stable solve can have a normwise residual of 4e-6 ||b|| there (measured in
+// the sparse-LU tests). A failure is handled like a non-finite step (reject, shrink h).
+//
+// Two controllers, selected at code generation by GS_CONTROLLER:
+//   0 "gradsolve": transcription of gradsolve/solvers/rodas5p_replay._record_one together with
+//     method.controller_update / controller_reject for RODAS5P_METHOD.
+//   1 "gravitax":  transcription of GRAVITAX's rodas5p_engine.controller_adapt, record_one_k and
+//     the make_trial_step_cls error norm (static index list, optional psi guard).
+// Both are written once as templates over a "stepper" so the same decision code runs on a real
+// trajectory and, for the conformance tests, on a prescribed error sequence.
+//
+// Saves (GS_SAVES 1, stage C): after every ACCEPTED step [t, t + h] the kernel evaluates the
+// Rodas5P continuous extension at each save time ts with t < ts <= t + h (one pointer per thread,
+// advancing monotonically over the trajectory's group row of save times), theta = (ts - t)/h,
+//     D_r = sum_i H[r][i] u_i  (stored-form H on the stored-form stage vectors u_i),
+//     y(ts) = (1 - theta) y0 + theta (y1 + (1 - theta)(D1 + theta (D2 + theta D3))),
+// computing the D_r only when the step contains a save, then calls the generated
+// sources(ts, y(ts), p, s, out) with s = the group's srctab row of that save, and writes the NSRC
+// outputs to S[(j * NSRC + c) * n + column] (SoA) or, when the caller asks for its own layout, to
+// S[(row * NSAVE + j) * NSRC + c] with row = sdst[column] (the FFI handler's layout note). A save at ts == t0 uses y0. A save
+// outside [t0, t1] gets NaN and makes the status 4 (unless the solve itself failed).
+//
+// Host/device dual: under __CUDACC__ the CUDA kernel and its FFI handler; otherwise a CPU FFI
+// handler (host loop, the validation target), a one-step debug FFI handler and an extern "C"
+// controller-sequence entry for the tests. GRADSOLVE_HOST_MAIN builds a standalone program.
+#include <math.h>
+#include <float.h>
+#ifdef __CUDACC__
+  #define HD __host__ __device__
+  #define REST __restrict__
+#else
+  #include <cstdio>
+  #include <cstdlib>
+  #define HD
+  #define REST
+#endif
+
+typedef @SCALAR@ real;
+
+@DEFINES@
+
+// The attempt function is the bulk of the kernel. GS_FORCE_INLINE 1 forces nvcc to inline it
+// into the stepper (an out-of-line attempt passes its arrays through the call ABI and spills).
+#if defined(__CUDACC__) && GS_FORCE_INLINE
+  #define HD_ATTEMPT __host__ __device__ __forceinline__
+#else
+  #define HD_ATTEMPT HD inline
+#endif
+
+#if GS_TAN_MUTATE == 5
+  #define GS_T1_TERM(x) ((real)0)
+#else
+  #define GS_T1_TERM(x) (x)
+#endif
+// Forward sensitivities (GS_NT > 0 directions, one direction per thread): direction 0 owns
+// the primal outputs (GS_OWN guards their writes); the tangent arguments below are empty
+// when GS_NT == 0, so that build is token-identical to the forward kernel.
+#if GS_NT
+  #define GS_OWN if (own)
+  #define GS_PW (NPARAM > 0 ? NPARAM : 1)
+  #define GS_TAN_PARAM , real* REST yd, const TanCtx* tc, int* REST tst
+  #define GS_TAN_ARG , yd, &tc, &tst
+#if GS_SAVES
+  #define GS_TAN_KPARAM const real* __restrict__ dy0, const real* __restrict__ dp, \
+      const real* __restrict__ dtab, const real* __restrict__ dtsave, \
+      const real* __restrict__ dsrctab, const real* __restrict__ dt1, real* __restrict__ dyf, \
+      real* __restrict__ dS, int* __restrict__ tstatus,
+#else
+  #define GS_TAN_KPARAM const real* __restrict__ dy0, const real* __restrict__ dp, \
+      const real* __restrict__ dtab, const real* __restrict__ dt1, real* __restrict__ dyf, \
+      int* __restrict__ tstatus,
+#endif
+#else
+  #define GS_OWN
+  #define GS_TAN_PARAM
+  #define GS_TAN_ARG
+  #define GS_TAN_KPARAM
+#endif
+#if GS_LIVE
+  #define GS_LIVE_HPARAM , const int* live
+#else
+  #define GS_LIVE_HPARAM
+#endif
+// Frozen-mesh oracle modes (tangent builds only): GS_DT_RECORD returns the accepted steps
+// rt/rh/rtn[MAXREC, n] (and, with saves, the save-to-step assignment sstep[NSAVE, n]);
+// GS_DT_REPLAY takes them back, with the accepted counts nrec[n].
+#if GS_DT_RECORD && GS_SAVES
+  #define GS_DT_KPARAM real* __restrict__ rt, real* __restrict__ rh, real* __restrict__ rtn, \
+      int maxrec, int* __restrict__ sstep,
+  #define GS_DT_HPARAM , real* rt, real* rh, real* rtn, int maxrec, int* sstep
+#elif GS_DT_RECORD
+  #define GS_DT_KPARAM real* __restrict__ rt, real* __restrict__ rh, real* __restrict__ rtn, \
+      int maxrec,
+  #define GS_DT_HPARAM , real* rt, real* rh, real* rtn, int maxrec
+#elif GS_DT_REPLAY && GS_SAVES
+  #define GS_DT_KPARAM const real* __restrict__ rt, const real* __restrict__ rh, \
+      const real* __restrict__ rtn, const int* __restrict__ nrec, int* __restrict__ sstep,
+  #define GS_DT_HPARAM , const real* rt, const real* rh, const real* rtn, const int* nrec, \
+      int* sstep
+#elif GS_DT_REPLAY
+  #define GS_DT_KPARAM const real* __restrict__ rt, const real* __restrict__ rh, \
+      const real* __restrict__ rtn, const int* __restrict__ nrec,
+  #define GS_DT_HPARAM , const real* rt, const real* rh, const real* rtn, const int* nrec
+#else
+  #define GS_DT_KPARAM
+  #define GS_DT_HPARAM
+#endif
+#if GS_NT && GS_SAVES
+  #define GS_TAN_HPARAM , const real* dy0, const real* dp, const real* dtab, \
+      const real* dtsave, const real* dsrctab, const real* dt1, real* dyf, real* dS, int* tstatus
+#elif GS_NT
+  #define GS_TAN_HPARAM , const real* dy0, const real* dp, const real* dtab, const real* dt1, \
+      real* dyf, int* tstatus
+#else
+  #define GS_TAN_HPARAM
+#endif
+
+// ---------------- generated pieces: f, J into slots, df/dt, sparse LU ----------------
+@PIECES@
+@TAN_PIECES@
+
+#if GS_RESIDUAL_CHECK == 3
+// One inexpensive residual test per checked stage (residual_check="normwise_cheap"):
+// ||b - M x||_inf <= GS_RESID_TOL_CHEAP (||b||_inf + ||M||_inf ||x||_inf), the normwise
+// backward-error form of the scaled pivot test, with ||M||_inf (max row sum of |M|) formed once per step.
+@MNORM@
+HD inline bool resid_cheap_ok(const real* REST vm, const real* REST x, const real* REST b,
+                              real mnorm) {
+  real mx[DIM];
+  lu_matvec(vm, x, mx);
+  real rmax = (real)0, bmax = (real)0, xmax = (real)0;
+  bool fin = true;
+  for (int d = 0; d < DIM; ++d) {
+    real r = b[d] - mx[d];
+    fin = fin && isfinite(r) && isfinite(x[d]);
+    rmax = fmax(rmax, fabs(r));
+    bmax = fmax(bmax, fabs(b[d]));
+    xmax = fmax(xmax, fabs(x[d]));
+  }
+  return fin && rmax <= (real)GS_RESID_TOL_CHEAP * (bmax + mnorm * xmax);
+}
+#endif
+
+#if GS_RESIDUAL_CHECK == 2
+// Normwise residual test, on the unfactored copy vm.
+HD inline bool resid_normwise_ok(const real* REST vm, const real* REST x, const real* REST b) {
+  real mx[DIM];
+  lu_matvec(vm, x, mx);
+  real rmax = (real)0, bmax = (real)0;
+  bool fin = true;
+  for (int d = 0; d < DIM; ++d) {
+    real r = mx[d] - b[d];
+    fin = fin && isfinite(r);
+    rmax = fmax(rmax, fabs(r));
+    bmax = fmax(bmax, fabs(b[d]));
+  }
+  return fin && rmax <= (real)GS_RESID_TOL * bmax;
+}
+#endif
+
+// ---------------- one attempted Rodas5P step ----------------
+// Returns false when the LU safety check fails (then ynew and err hold NaN). On success ynew is
+// the order-5 solution and err the embedded error vector (already h-scaled, as in the a/C form).
+// Stage vectors, two layouts with saves (GS_SAVES 1), chosen at code generation:
+//   GS_U_STEPPER 1: the caller (the stepper) holds u[8][DIM] and forms the dense vectors in place
+//     after an accepted step that contains a save (dense_coeffs_inplace);
+//   GS_U_STEPPER 0: u stays local here and, when want_dense, the dense vectors
+//     D_r = sum_i H[r][i] u_i are written to the caller's D[3][DIM] before returning.
+// Without saves u is always local. Same arithmetic in every layout.
+HD_ATTEMPT bool rodas5p_attempt(real t, const real* REST y, real h, const real* REST p,
+                                const real* REST tab, real* REST ynew, real* REST err
+#if GS_NT
+                                , real (*u)[DIM], real* REST v, real* REST vm
+#elif GS_SAVES && GS_U_STEPPER
+                                , real (*u)[DIM]
+#elif GS_SAVES
+                                , real (*REST D)[DIM], bool want_dense
+#endif
+                                GS_FC_PARAM) {
+#if !GS_NT
+  real v[NSLOT];
+#if GS_RESIDUAL_CHECK
+  real vm[NNZ_M];
+#endif
+#if !(GS_SAVES && GS_U_STEPPER)
+  real u[8][DIM];
+#endif
+#endif
+#if GS_REUSE_BUFFERS
+  // Lean frame (same arithmetic): the stage argument and the row scale live in ynew, which is
+  // written only after the last stage; each stage's field writes straight into rhs.
+  real rhs[DIM];
+  real* REST ya = ynew;
+#else
+  real ya[DIM], fa[DIM], rhs[DIM];
+#endif
+#if HAS_DFDT
+  real ft[DIM];
+  dfdt(t, y, p, tab, ft);
+#endif
+  // M = I/(h gamma) - J in the slot array.
+  for (int s = 0; s < NSLOT; ++s) v[s] = (real)0;
+  jac_slots(t, y, p, tab, v);
+  for (int s = 0; s < NSLOT; ++s) v[s] = -v[s];
+  add_diag(v, (real)1 / (h * (real)RODAS5P_GAMMA));
+#if GS_RESIDUAL_CHECK || GS_NT
+  for (int s = 0; s < NNZ_M; ++s) vm[s] = v[s];
+#endif
+#if GS_RESIDUAL_CHECK == 3
+  const real mnorm = m_inf_norm(vm);
+#endif
+#if GS_PIVOT_SCALED
+#if GS_REUSE_BUFFERS
+  real* REST rs = ya;
+#else
+  real rs[DIM];
+#endif
+  lu_row_scale(v, rs);                  // slots 0 .. NNZ_M-1 still hold the unfactored M
+#endif
+  lu_factor(v);
+#if GS_PIVOT_SCALED
+  bool ok = lu_pivots_ok(v, rs) != 0;
+#else
+  bool ok = lu_pivots_ok(v);
+#endif
+@STAGES@
+#if GS_SAVES && !GS_U_STEPPER && !GS_NT
+  if (want_dense) {
+#if GS_DENSE_PRUNE
+@DENSE_D_PRUNED@
+#else
+    GS_DIM_PRAGMA
+    for (int d = 0; d < DIM; ++d) {
+@DENSE_D@
+    }
+#endif
+  }
+#endif
+  return true;
+}
+
+#if GS_NT
+// ---------------- forward sensitivities: tangent of one ACCEPTED step ----------------
+// On the frozen mesh (t, h and the accept/reject sequence from the primal), one direction:
+//     M ud_i = fd_i + sum_{j<i} (C_ij / h) ud_j + h d_i ftd + Jd u_i,   Md = -Jd on M's slots,
+//     Yd_i = yd + sum_{j<i} a_ij ud_j,   yd_next = yd + sum_i b_i ud_i,
+// fd_i = field_dot at the stage point (t + c_i h, Y_i) along (Yd_i, pd, tabd), ftd and Jd at
+// (t, y). The primal's factors v, stages u and unfactored copy vm are reused (immutable here).
+// yd: in the tangent at t, out the tangent at t + h. Returns 0 if a tangent solve fails the
+// residual test (componentwise, with an absolute floor), 2 if
+// every solve passes but at least one only through that floor (a negligible tangent), else 1. On
+// the frozen mesh neither can reject the step; the caller counts them in the direction's status.
+HD_ATTEMPT int tangent_step(real t, real h, const real* REST y, real (*u)[DIM],
+                             const real* REST v, const real* REST vm, const real* REST p,
+                             const real* REST pd, const real* REST tab, const real* REST tabd,
+                             real* REST yd, real (*ud)[DIM]) {
+  (void)vm;
+  real md[NNZ_M];
+  for (int s = 0; s < NNZ_M; ++s) md[s] = (real)0;
+  jac_slots_dot(t, y, yd, p, pd, tab, tabd, md);
+  for (int s = 0; s < NNZ_M; ++s) md[s] = -md[s];
+#if HAS_DFDT
+  real ft[DIM], ftd[DIM];
+  dfdt_dot(t, y, yd, p, pd, tab, tabd, ft, ftd);
+#if GS_TAN_MUTATE == 2
+  for (int d = 0; d < DIM; ++d) ftd[d] = (real)0;     // test-only mutation: f_t dropped
+#endif
+#endif
+  real ya[DIM], yad[DIM], fa[DIM], fad[DIM], rhs[DIM], mu[DIM];
+  bool ok = true, fl = false;
+@TAN_STAGES@
+  return ok ? (fl ? 2 : 1) : 0;
+}
+
+// D_r = sum_i H[r][i] u_i (rows 0..2) and Delta = sum_i b_i u_i (row 3, = y_next - y by
+// contraction, never formed as a difference) for every state component
+// (the t1 term needs all of them).
+HD inline void dense_coeffs_full_to(real (*u)[DIM], real (*D)[DIM]) {
+  for (int d = 0; d < DIM; ++d) {
+@DENSE_D@
+@DENSE_DELTA@
+  }
+}
+#endif
+
+#if GS_SAVES
+// ---------------- dense output (continuous extension) ----------------
+#if GS_U_STEPPER
+// u[0..2] := D1, D2, D3 = sum_i H[r][i] u_i, in place (u is dead after the step is accepted).
+HD inline void dense_coeffs_inplace(real (*u)[DIM]) {
+#if GS_DENSE_PRUNE
+  // only the state components the sources read (DENSE_PRUNE_IDX)
+@DENSE_INPLACE_PRUNED@
+#else
+  GS_DIM_PRAGMA
+  for (int d = 0; d < DIM; ++d) {
+@DENSE_INPLACE@
+  }
+#endif
+}
+#endif
+
+#if GS_NT
+// Non-destructive dense vectors (the primal stages stay intact for the tangent); the
+// components the sources read when GS_DENSE_PRUNE, else all.
+HD inline void dense_coeffs_to(real (*u)[DIM], real (*D)[DIM]) {
+#if GS_DENSE_PRUNE
+@DENSE_D_PRUNED@
+@DENSE_DELTA_PRUNED@
+#else
+  GS_DIM_PRAGMA
+  for (int d = 0; d < DIM; ++d) {
+@DENSE_D@
+@DENSE_DELTA@
+  }
+#endif
+}
+
+// Tangent of y(t_s) at theta for a moving save time: the tangent interpolant (from yd0, yd1
+// and the tangent dense vectors Dd) plus sc * P'(theta), sc = tdot_s / h, where
+//     P'(theta) = Delta + (1 - 2 theta) Q + theta (1 - theta)(D2 + 2 theta D3),
+//     Q = D1 + theta D2 + theta^2 D3,  Delta = D[3] = sum_i b_i u_i (a contraction),
+// is the interpolant's own derivative in theta.
+HD inline void dense_point_tan(const real* REST y0, const real* REST y1, real (*D)[DIM],
+                               const real* REST yd0, const real* REST yd1, real (*Dd)[DIM],
+                               real th, real sc, real* REST ysd) {
+  (void)y0; (void)y1;               // P' uses the contracted Delta = D[3], not y1 - y0
+#if GS_TAN_MUTATE == 4
+  sc = (real)0;                     // test-only mutation: the moving-save term dropped
+#endif
+  const real om = (real)1 - th;
+#if GS_DENSE_PRUNE
+@DENSE_POINT_TAN_PRUNED@
+#else
+  for (int d = 0; d < DIM; ++d) {
+@DENSE_POINT_TAN@
+  }
+#endif
+}
+#endif
+
+// y(t + theta h) from y0, y1 and D (the three dense vectors); the Horner form of
+// rodas5p_step.rodas5p_dense_eval, same operation order. theta == 1 returns y1 exactly.
+HD inline void dense_point(const real* REST y0, const real* REST y1, real (*D)[DIM], real th,
+                           real* REST ys) {
+  const real om = (real)1 - th;
+#if GS_DENSE_PRUNE
+  // only the state components the sources read; the other entries of ys are never read
+@DENSE_POINT_PRUNED@
+#else
+  GS_DIM_PRAGMA
+  for (int d = 0; d < DIM; ++d)
+    ys[d] = om * y0[d] + th * (y1[d] + om * (D[0][d] + th * (D[1][d] + th * D[2][d])));
+#endif
+}
+#endif
+
+// ---------------- error norms ----------------
+// gradsolve: sc = atol + rtol max(|y|, |y_next|); err = sqrt(mean over ALL D of (err/sc)^2).
+HD inline real norm_gradsolve(const real* REST y, const real* REST ynew, const real* REST err,
+                              real rtol, real atol) {
+  real s2 = (real)0;
+  for (int d = 0; d < DIM; ++d) {
+    real sc = atol + rtol * fmax(fabs(y[d]), fabs(ynew[d]));
+    real q = err[d] / sc;
+    s2 += q * q;
+  }
+  return sqrt(s2 / (real)DIM);
+}
+
+// gravitax (make_trial_step_cls): a NaN in err becomes inf; a NaN anywhere in y_next makes the
+// scale use y; scale = atol + max(|y|, |y1c|) rtol; RMS over the static index list, plus the
+// optional psi guard term appended as one more component.
+HD inline real norm_gravitax(const real* REST y, const real* REST ynew, const real* REST err,
+                             const real* REST p, real rtol, real atol) {
+  bool anynan = false;
+  for (int d = 0; d < DIM; ++d) anynan = anynan || isnan(ynew[d]);
+  real s2 = (real)0;
+@NORM_GRAVITAX@
+}
+
+// ---------------- controllers ----------------
+// Stepper interface: bool attempt(t, h, real* enorm) runs one trial step and writes the
+// controller's scaled error norm; for "gradsolve" the return value is the finiteness flag
+// (LU check passed, y_next and err finite); "gravitax" folds everything into enorm (INFINITY on
+// an LU check failure) and ignores the return value. accept(t, h, t_new) commits y_next for the
+// step from t to t_new taken with step size h (and emits the saves in (t, t_new]). trace() is
+// called once per attempt after the decision (a no-op on real trajectories).
+
+#if GS_CONTROLLER == 0
+// gradsolve: rodas5p_replay._record_one + method.controller_update/controller_reject.
+template <class S>
+HD inline int drive(S& s, real t0, real t1, real dt0, int max_steps, int* na_out, int* nr_out) {
+  real t = t0, dt = dt0;
+  real err_prev = (real)1;
+  bool accepted_any = false;
+  int na = 0, nr = 0, status = -1;
+  const real floor_ = ((real)4.0 * (real)DBL_EPSILON) * fmax(fabs(t0), fabs(t1 - t0));
+  for (int it = 0; it < max_steps; ++it) {
+    if (t >= t1) break;
+    real h = (t1 - t < dt) ? (t1 - t) : dt;                       // min(dt, t1 - t)
+    if (t + h == t || h <= floor_) { status = 2; break; }          // underflow / degenerate
+    real e;
+    bool fin = s.attempt(t, h, &e);
+    if (!fin || !isfinite(e)) {                                   // bounded shrink, no NaN fed
+      ++nr;
+      dt = h * (real)FAC_MIN;
+      s.trace(0, dt, err_prev, accepted_any ? (real)1 : (real)0);
+      continue;
+    }
+    if (e <= (real)1) {
+#if GS_SAVES
+      real tn = t + h;
+      s.accept(t, h, tn);
+      t = tn;
+#else
+      t = t + h;
+      s.accept();
+#endif
+      ++na;
+      real ef = fmax(e, (real)ERR_FLOOR);
+      real prev = accepted_any ? err_prev : (real)1;
+      real fac = (real)SAFETY * pow(ef, (real)NEG_BETA1) * pow(prev, (real)BETA2);
+      fac = fmin(fmax(fac, (real)FAC_MIN), (real)FAC_MAX);
+      dt = h * fac;
+      err_prev = e;
+      accepted_any = true;
+      s.trace(1, dt, err_prev, (real)1);
+    } else {
+      ++nr;
+      real ef = fmax(e, (real)ERR_FLOOR);
+      real fac = (real)SAFETY * pow(ef, (real)NEG_BETA1);           // I-form, history unchanged
+      fac = fmin(fmax(fac, (real)FAC_MIN), (real)FAC_MAX);
+      dt = h * fac;
+      s.trace(0, dt, err_prev, accepted_any ? (real)1 : (real)0);
+    }
+  }
+  if (status < 0) status = (t >= t1) ? 0 : 1;
+  *na_out = na; *nr_out = nr;
+  return status;
+}
+#else
+// gravitax: controller_adapt + record_one_k.
+// Adapted from diffrax (https://github.com/patrick-kidger/diffrax), Apache-2.0; licence in LICENSES/diffrax-Apache-2.0.txt.
+@GRAVITAX_DRIVE@
+#endif
+
+// The stepper over one real trajectory.
+struct TrajStepper {
+  real y[DIM], ynew[DIM], err[DIM];
+#if GS_NT
+  // Forward sensitivities: the last attempt's stages, LU factors and unfactored M stay here,
+  // immutable until the step is committed, so the tangent of an accepted step reuses them.
+  real u[8][DIM], v[NSLOT], vm[NNZ_M];
+  real ud[8][DIM], yd[DIM];  // this direction's tangent stages and state tangent
+  const real* pd;            // parameter tangent (NPARAM values)
+  const real* tabd;          // tangent table row, interleaved: TABDOT(i) = tabd[i * GS_NT]
+  real tcur, hcur;           // the last attempt's t and h
+  real yprev[DIM], hlast;    // start state and step of the last accepted step (t1 term)
+  int tfail;                 // tangent steps with a solve that failed the residual test
+  int tflo;                  // tangent steps that passed only through the absolute floor
+  bool own;                  // direction 0: writes the primal outputs
+#if GS_NT_SHARED
+  // Shared-primal mapping (shared_primal=True): every direction's tangent state; sel(k) / put(k)
+  // swap direction k in and out of the single-direction members above, one direction at a time.
+  real ydA[GS_NT][DIM];
+  const real* pdA[GS_NT];
+  const real* tabdA[GS_NT];
+  int tfailA[GS_NT], tfloA[GS_NT];
+#if GS_DT_REPLAY
+  real ydprevA[GS_NT][DIM], udA[GS_NT][8][DIM];
+#endif
+#endif
+#if GS_DT_RECORD || GS_DT_REPLAY
+  // Frozen-mesh oracles: the accepted-step record and the save-to-step
+  // assignment (j -> the step that evaluates save j; -1 at t0, -2 dead, -3 unreached).
+  int cur_step, nrec;        // the step being accepted; accepted steps so far
+  int* sstep; long long rn;  // assignment of this trajectory, sstep[j * rn]
+#endif
+#if GS_DT_RECORD
+  real *rt, *rh, *rtn; int maxrec;     // recorded t, h and t_new of each accepted step
+#endif
+#if GS_DT_REPLAY
+  real ydprev[DIM], tlast;   // the last step's start tangent and time (y at the passed t1)
+#endif
+#elif GS_SAVES && GS_U_STEPPER
+  real u[8][DIM];          // stage vectors of the last attempt; u[0..2] := D on a save
+#endif
+  const real* p;
+  const real* tab;
+  real rtol, atol;
+#if GS_STATS
+  int st_res[8];           // attempts rejected by the residual test, by first failing stage
+  int st_piv;              // attempts rejected by the pivot test
+  real t_res;              // t of the first residual rejection (NaN if none)
+#endif
+#if GS_SAVES
+  const real* ts;          // this group's save times, increasing, nsave of them
+  const real* srow;        // this group's srctab row: NSROW values per save
+#if GS_LIVE
+  const int* live;         // this group's live mask (GS_LIVE): a dead save is never evaluated
+#endif
+  GS_SREAL* S;             // output base; entry (j, c) of this trajectory at S[(j NSRC + c) sn + col]
+                           //   (SoA: sn = n, col = its column; caller layout: sn = 1, col = row NSAVE NSRC)
+  long long sn, col;
+  int nsave, ptr;
+#if !GS_U_STEPPER
+  real D[3][DIM];          // dense-output vectors of the last attempt, valid when dense_valid
+  bool dense_valid;
+#endif
+#if GS_NT
+  const real* tsd;         // this direction's save-time tangents: tsd[j * GS_NT]
+  const real* srowd;       // tangent srctab rows, interleaved: SDOT(i) of save j at
+                           //   srowd + j * NSROW * GS_NT
+  real* dS;                // this direction's source tangents, same layout as S
+  int pend0, pend1;        // saves at t0: their tangent needs the first step's P'(0)
+#if GS_NT_SHARED
+  const real* tsdA[GS_NT];
+  const real* srowdA[GS_NT];
+  real* dSA[GS_NT];
+#endif
+#endif
+  HD void emit(int j, real tj, const real* ys) {
+#if GS_DT_RECORD
+    if (own) sstep[(long long)j * rn] = cur_step;
+#endif
+    real out[NSRC];
+    sources(tj, ys, p, srow + (long long)j * NSROW, out);
+    for (int c = 0; c < NSRC; ++c) GS_OWN S[((long long)j * NSRC + c) * sn + col] = GS_SCAST(out[c]);
+  }
+#if GS_LIVE
+  // A dead save (outside GRAVITAX's live mask): exact zeros for S and every direction's dS,
+  // written instead of any evaluation (dead saves).
+  HD void emit_zero(int j) {
+#if GS_DT_RECORD
+    if (own) sstep[(long long)j * rn] = -2;
+#endif
+    for (int c = 0; c < NSRC; ++c) GS_OWN S[((long long)j * NSRC + c) * sn + col] = (GS_SREAL)0;
+#if GS_NT
+#if GS_NT_SHARED
+    for (int k = 0; k < GS_NT; ++k)
+      for (int c = 0; c < NSRC; ++c) dSA[k][((long long)j * NSRC + c) * sn + col] = (real)0;
+#else
+    for (int c = 0; c < NSRC; ++c) dS[((long long)j * NSRC + c) * sn + col] = (real)0;
+#endif
+#endif
+  }
+#endif
+  HD void emit_nan(int j) {
+#if GS_DT_RECORD
+    if (own) sstep[(long long)j * rn] = -3;
+#endif
+    for (int c = 0; c < NSRC; ++c) GS_OWN S[((long long)j * NSRC + c) * sn + col] = (GS_SREAL)NAN;
+#if GS_NT
+#if GS_NT_SHARED
+    for (int k = 0; k < GS_NT; ++k)
+      for (int c = 0; c < NSRC; ++c) dSA[k][((long long)j * NSRC + c) * sn + col] = (real)NAN;
+#else
+    for (int c = 0; c < NSRC; ++c) dS[((long long)j * NSRC + c) * sn + col] = (real)NAN;
+#endif
+#endif
+  }
+#if GS_NT
+  // A save with its tangent: S (direction 0 only) and this direction's dS.
+  HD void emit_tan(int j, real tj, real tjd, const real* ys, const real* ysd) {
+#if GS_DT_RECORD
+    if (own) sstep[(long long)j * rn] = cur_step;
+#endif
+    real out[NSRC], outd[NSRC];
+    sources_dot(tj, tjd, ys, ysd, p, pd, srow + (long long)j * NSROW,
+                srowd + (long long)j * NSROW * GS_NT, out, outd);
+    if (own)
+      for (int c = 0; c < NSRC; ++c) S[((long long)j * NSRC + c) * sn + col] = GS_SCAST(out[c]);
+    for (int c = 0; c < NSRC; ++c) dS[((long long)j * NSRC + c) * sn + col] = outd[c];
+  }
+#endif
+#endif
+#if GS_NT_SHARED
+  HD void sel(int k) {
+    for (int d = 0; d < DIM; ++d) yd[d] = ydA[k][d];
+    pd = pdA[k]; tabd = tabdA[k]; tfail = tfailA[k]; tflo = tfloA[k]; own = (k == 0);
+#if GS_DT_REPLAY
+    for (int d = 0; d < DIM; ++d) ydprev[d] = ydprevA[k][d];
+    for (int i = 0; i < 8; ++i) for (int d = 0; d < DIM; ++d) ud[i][d] = udA[k][i][d];
+#endif
+#if GS_SAVES
+    tsd = tsdA[k]; srowd = srowdA[k]; dS = dSA[k];
+#endif
+  }
+  HD void put(int k) {
+    for (int d = 0; d < DIM; ++d) ydA[k][d] = yd[d];
+    tfailA[k] = tfail; tfloA[k] = tflo;
+#if GS_DT_REPLAY
+    for (int d = 0; d < DIM; ++d) ydprevA[k][d] = ydprev[d];
+    for (int i = 0; i < 8; ++i) for (int d = 0; d < DIM; ++d) udA[k][i][d] = ud[i][d];
+#endif
+  }
+#endif
+  HD bool attempt(real t, real h, real* enorm) {
+#if GS_STATS
+    int fc = 0;
+#endif
+#if GS_NT
+    tcur = t; hcur = h;
+    bool ok = rodas5p_attempt(t, y, h, p, tab, ynew, err, u, v, vm GS_FC_ARG);
+#elif GS_SAVES && GS_U_STEPPER
+    bool ok = rodas5p_attempt(t, y, h, p, tab, ynew, err, u GS_FC_ARG);
+#elif GS_SAVES
+    // The accepted interval (t, t_new] has t_new - t = h up to rounding, so a save it contains
+    // satisfies ts <= t + 2h: the D_r are formed only for attempts that may contain a save.
+    dense_valid = ptr < nsave && ts[ptr] <= t + (real)2 * h;
+    bool ok = rodas5p_attempt(t, y, h, p, tab, ynew, err, D, dense_valid GS_FC_ARG);
+#else
+    bool ok = rodas5p_attempt(t, y, h, p, tab, ynew, err GS_FC_ARG);
+#endif
+#if GS_STATS
+    if (fc >= 1 && fc <= 8) { ++st_res[fc - 1]; if (isnan(t_res)) t_res = t; }
+    else if (fc == 9) ++st_piv;
+#endif
+#if GS_CONTROLLER == 0
+    if (!ok) { *enorm = (real)NAN; return false; }
+    bool fin = true;
+    for (int d = 0; d < DIM; ++d) fin = fin && isfinite(ynew[d]) && isfinite(err[d]);
+    if (!fin) { *enorm = (real)NAN; return false; }
+    *enorm = norm_gradsolve(y, ynew, err, rtol, atol);
+    return true;
+#else
+    *enorm = ok ? norm_gravitax(y, ynew, err, p, rtol, atol) : (real)INFINITY;
+    return ok;
+#endif
+  }
+#if GS_NT
+  // Accepted step [t, tn] taken with step h: its tangent (the stages are still those of this
+  // attempt), then the saves it contains, then the commit.
+  HD void accept_tan(real t, real h, real tn) {
+#if GS_NT_SHARED
+#if GS_SAVES
+    const int ptr0 = ptr, pe0 = pend0;
+#endif
+    for (int k = 0; k < GS_NT; ++k) {     // every direction on this step's stages and LU factors
+      sel(k);
+#if GS_SAVES
+      ptr = ptr0; pend0 = pe0;
+#endif
+      accept_tan_dir(t, h, tn);
+      put(k);
+    }
+    own = true;
+#else
+    accept_tan_dir(t, h, tn);
+#endif
+    accept_commit(t, h);
+  }
+  HD void accept_tan_dir(real t, real h, real tn) {
+    (void)tn;
+#if GS_DT_RECORD || GS_DT_REPLAY
+    cur_step = nrec;
+#endif
+#if GS_DT_RECORD
+    if (own && nrec < maxrec) { rt[nrec * rn] = t; rh[nrec * rn] = h; rtn[nrec * rn] = tn; }
+#endif
+    real ydn[DIM];
+    for (int d = 0; d < DIM; ++d) ydn[d] = yd[d];
+    {
+      const int tcode = tangent_step(t, h, y, u, v, vm, p, pd, tab, tabd, yd, ud);
+      if (tcode == 0) ++tfail; else if (tcode == 2) ++tflo;
+    }
+#if GS_SAVES && GS_DT_REPLAY
+    // Replay: the saves the record assigns to this step, each with ITS step's polynomial; a
+    // perturbed save time can leave [t, t + h], and the polynomial is then extrapolated.
+    bool here = cur_step == 0 && pend0 < pend1;
+    for (int j = 0; j < nsave && !here; ++j) here = sstep[(long long)j * rn] == cur_step;
+    if (here) {
+      real Dp[4][DIM], Dd[4][DIM];
+      dense_coeffs_to(u, Dp);
+      dense_coeffs_to(ud, Dd);
+      for (; cur_step == 0 && pend0 < pend1; ++pend0) {
+        real ysd[DIM];
+        const real tjd = tsd[(long long)pend0 * GS_NT];
+        dense_point_tan(y, ynew, Dp, ydn, yd, Dd, (real)0, tjd / h, ysd);
+        real out[NSRC], outd[NSRC];
+        sources_dot(ts[pend0], tjd, y, ysd, p, pd, srow + (long long)pend0 * NSROW,
+                    srowd + (long long)pend0 * NSROW * GS_NT, out, outd);
+        for (int c = 0; c < NSRC; ++c) dS[((long long)pend0 * NSRC + c) * sn + col] = outd[c];
+      }
+      for (int j = 0; j < nsave; ++j) {
+        if (sstep[(long long)j * rn] != cur_step) continue;
+        const real th = (ts[j] - t) / h;
+        const real tjd = tsd[(long long)j * GS_NT];
+        real ys[DIM], ysd[DIM];
+        dense_point(y, ynew, Dp, th, ys);
+        dense_point_tan(y, ynew, Dp, ydn, yd, Dd, th, tjd / h, ysd);
+        emit_tan(j, ts[j], tjd, ys, ysd);
+      }
+    }
+#elif GS_SAVES
+    if (pend0 < pend1 || (ptr < nsave && ts[ptr] <= tn)) {
+      real Dp[4][DIM], Dd[4][DIM];   // row 3: Delta (Dd's is not needed, but formed alike)
+      dense_coeffs_to(u, Dp);
+      dense_coeffs_to(ud, Dd);
+      for (; pend0 < pend1; ++pend0) {  // saves at t0 (S written before the solve): theta = 0
+#if GS_LIVE
+        if (!live[pend0]) continue;     // dead: zeros already written
+#endif
+        real ysd[DIM];
+        const real tjd = tsd[(long long)pend0 * GS_NT];
+        dense_point_tan(y, ynew, Dp, ydn, yd, Dd, (real)0, tjd / h, ysd);
+        real out[NSRC], outd[NSRC];
+        sources_dot(ts[pend0], tjd, y, ysd, p, pd, srow + (long long)pend0 * NSROW,
+                    srowd + (long long)pend0 * NSROW * GS_NT, out, outd);
+        for (int c = 0; c < NSRC; ++c) dS[((long long)pend0 * NSRC + c) * sn + col] = outd[c];
+      }
+      while (ptr < nsave && ts[ptr] <= tn) {
+#if GS_LIVE
+        if (!live[ptr]) { emit_zero(ptr); ++ptr; continue; }
+#endif
+        const real th = (ts[ptr] - t) / h;
+        const real tjd = tsd[(long long)ptr * GS_NT];
+        real ys[DIM], ysd[DIM];
+        dense_point(y, ynew, Dp, th, ys);
+        dense_point_tan(y, ynew, Dp, ydn, yd, Dd, th, tjd / h, ysd);
+        emit_tan(ptr, ts[ptr], tjd, ys, ysd);
+        ++ptr;
+      }
+    }
+#endif
+#if GS_DT_REPLAY
+    for (int d = 0; d < DIM; ++d) ydprev[d] = ydn[d];
+#endif
+  }
+  // The primal commit of an accepted step, once for all directions.
+  HD void accept_commit(real t, real h) {
+    for (int d = 0; d < DIM; ++d) yprev[d] = y[d];
+    hlast = h;
+#if GS_DT_REPLAY
+    tlast = t;
+#else
+    (void)t;
+#endif
+#if GS_DT_RECORD || GS_DT_REPLAY
+    ++nrec;
+#endif
+    for (int d = 0; d < DIM; ++d) y[d] = ynew[d];   // commit
+  }
+#endif
+#if GS_SAVES && GS_NT
+  HD void accept(real t, real h, real tn) { accept_tan(t, h, tn); }
+#elif GS_NT
+  HD void accept() { accept_tan(tcur, hcur, tcur + hcur); }
+#elif GS_SAVES
+  HD void accept(real t, real h, real tn) {
+#if GS_U_STEPPER
+    if (ptr < nsave && ts[ptr] <= tn) {       // this step contains a save: D_r once
+      dense_coeffs_inplace(u);
+      while (ptr < nsave && ts[ptr] <= tn) {
+#if GS_LIVE
+        if (!live[ptr]) { emit_zero(ptr); ++ptr; continue; }
+#endif
+        real ys[DIM];
+        dense_point(y, ynew, u, (ts[ptr] - t) / h, ys);
+        emit(ptr, ts[ptr], ys);
+        ++ptr;
+      }
+    }
+#else
+    while (ptr < nsave && ts[ptr] <= tn) {    // the saves this step contains
+#if GS_LIVE
+      if (!live[ptr]) { emit_zero(ptr); ++ptr; continue; }
+#endif
+      if (dense_valid) {
+        real ys[DIM];
+        dense_point(y, ynew, D, (ts[ptr] - t) / h, ys);
+        emit(ptr, ts[ptr], ys);
+      } else {
+        emit_nan(ptr);                          // unreachable: ts <= t_new implies ts <= t + 2h
+      }
+      ++ptr;
+    }
+#endif
+    for (int d = 0; d < DIM; ++d) y[d] = ynew[d];
+  }
+#else
+  HD void accept() { for (int d = 0; d < DIM; ++d) y[d] = ynew[d]; }
+#endif
+  HD void trace(int, real, real, real) {}
+};
+
+#if GS_STATS
+// Safeguard-statistics outputs of one trajectory: counts[c * sn + col] (c = 0..7 residual by
+// first failing stage, 8 pivot) and tfirst[col].
+struct StatsCtx {
+  int* cnt; real* tfirst; long long sn, col;
+};
+#endif
+#if GS_SAVES
+// Save context of one trajectory: its group's rows and its output column.
+struct SaveCtx {
+  const real* ts; const real* srow; GS_SREAL* S; long long sn, col; int nsave;
+#if GS_LIVE
+  const int* live;
+#endif
+};
+#endif
+
+#if GS_NT
+// Tangent inputs of one (trajectory, direction): parameter tangent, tangent table row and,
+// with saves, the save-time tangents, the tangent srctab rows and this direction's dS base.
+struct TanCtx {
+  const real* pd; const real* tabd; real t1d; bool own;
+#if GS_SAVES
+  const real* tsd; const real* srowd; real* dS;
+#endif
+#if GS_DT_RECORD || GS_DT_REPLAY
+  int* sstep; long long rn;
+#endif
+#if GS_DT_RECORD
+  real *rt, *rh, *rtn; int maxrec;
+#endif
+#if GS_DT_REPLAY
+  const real *rt, *rh, *rtn; int nrec;
+#endif
+};
+
+#if GS_DT_REPLAY
+// The replay driver: the recorded accepted steps, in order, with no controller and no
+// rejection (the frozen mesh of oracles 3 and 5). The attempt's error norm is ignored.
+template <class S>
+HD inline int drive_replay(S& s, const real* rt, const real* rh, const real* rtn, long long rn,
+                           int nrec, int* na_out, int* nr_out) {
+  for (int m = 0; m < nrec; ++m) {
+    real e;
+    s.attempt(rt[m * rn], rh[m * rn], &e);
+    s.accept_tan(rt[m * rn], rh[m * rn], rtn[m * rn]);
+  }
+  *na_out = nrec; *nr_out = 0;
+  return 0;
+}
+#endif
+#endif
+
+// Status: 0 reached t1; 1 max_steps attempts exhausted; 2 step underflow (gradsolve);
+// 3 reached t1 with a non-finite state (gravitax's 'nonfinite'); 4 (GS_SAVES) the solve
+// succeeded but a save time lies outside [t0, t1] (those saves are NaN). 1-3 take precedence.
+HD inline int solve_one(real* REST y, const real* REST p, const real* REST tab, real t0, real t1,
+#if GS_SAVES
+                        real dt0, real rtol, real atol, int max_steps, int* na, int* nr,
+                        const SaveCtx* sv GS_STATS_PARAM GS_TAN_PARAM) {
+#else
+                        real dt0, real rtol, real atol, int max_steps, int* na, int* nr GS_STATS_PARAM GS_TAN_PARAM) {
+#endif
+  TrajStepper s;
+  for (int d = 0; d < DIM; ++d) s.y[d] = y[d];
+  s.p = p; s.tab = tab; s.rtol = rtol; s.atol = atol;
+#if GS_NT
+#if GS_NT_SHARED
+  for (int k = 0; k < GS_NT; ++k) {   // yd[k DIM + d], tc[k], tst[k]: every direction of this trajectory
+    for (int d = 0; d < DIM; ++d) s.ydA[k][d] = yd[(long long)k * DIM + d];
+    s.pdA[k] = tc[k].pd; s.tabdA[k] = tc[k].tabd; s.tfailA[k] = 0; s.tfloA[k] = 0;
+  }
+#endif
+  for (int d = 0; d < DIM; ++d) s.yd[d] = yd[d];
+  s.pd = tc->pd; s.tabd = tc->tabd; s.own = tc->own; s.tfail = 0; s.tflo = 0;
+  s.tcur = t0; s.hcur = (real)0; s.hlast = (real)0;
+#if GS_DT_RECORD || GS_DT_REPLAY
+  s.cur_step = -1; s.nrec = 0; s.sstep = tc->sstep; s.rn = tc->rn;
+#endif
+#if GS_DT_RECORD
+  s.rt = tc->rt; s.rh = tc->rh; s.rtn = tc->rtn; s.maxrec = tc->maxrec;
+#endif
+#if GS_DT_REPLAY
+  s.tlast = t0;
+#endif
+#endif
+#if GS_STATS
+  for (int c = 0; c < 8; ++c) s.st_res[c] = 0;
+  s.st_piv = 0; s.t_res = (real)NAN;
+#endif
+#if GS_SAVES
+  bool outside = false;
+  s.ts = sv->ts; s.srow = sv->srow; s.S = sv->S; s.sn = sv->sn; s.col = sv->col;
+  s.nsave = sv->nsave; s.ptr = 0;
+#if GS_LIVE
+  s.live = sv->live;
+#endif
+#if GS_NT
+  s.tsd = tc->tsd; s.srowd = tc->srowd; s.dS = tc->dS;
+#if GS_NT_SHARED
+  for (int k = 0; k < GS_NT; ++k) { s.tsdA[k] = tc[k].tsd; s.srowdA[k] = tc[k].srowd; s.dSA[k] = tc[k].dS; }
+#endif
+#endif
+#if !GS_U_STEPPER
+  s.dense_valid = false;
+#endif
+#if GS_DT_REPLAY
+  // Replay: the saves by the recorded assignment (-2 dead, -3 unreached, -1 at t0), not by
+  // the current save times, which an FD oracle perturbs.
+  (void)outside;
+  s.pend0 = s.pend1 = 0;
+  for (int j = 0, first = 1; j < s.nsave; ++j) {
+    const int a = s.sstep[(long long)j * s.rn];
+#if GS_LIVE
+    if (a == -2) { s.emit_zero(j); continue; }
+#endif
+    if (a == -3 || a == -2) { s.emit_nan(j); continue; }
+    if (a == -1) { s.emit(j, s.ts[j], s.y); if (first) { s.pend0 = j; first = 0; } s.pend1 = j + 1; }
+  }
+#else
+  while (s.ptr < s.nsave && s.ts[s.ptr] < t0) {
+#if GS_LIVE
+    if (!s.live[s.ptr]) { s.emit_zero(s.ptr); ++s.ptr; continue; }   // dead: never outside
+#endif
+    s.emit_nan(s.ptr); outside = true; ++s.ptr; }
+#if GS_NT
+  s.pend0 = s.ptr;
+#endif
+  while (s.ptr < s.nsave && s.ts[s.ptr] == t0) {
+#if GS_LIVE
+    if (!s.live[s.ptr]) { s.emit_zero(s.ptr); ++s.ptr; continue; }
+#endif
+    s.emit(s.ptr, t0, s.y); ++s.ptr; }
+#if GS_NT
+  s.pend1 = s.ptr;
+#endif
+#endif
+#endif
+#if GS_DT_REPLAY
+  (void)dt0; (void)max_steps;
+  int st = drive_replay(s, tc->rt, tc->rh, tc->rtn, tc->rn, tc->nrec, na, nr);
+#else
+  int st = drive(s, t0, t1, dt0, max_steps, na, nr);
+#endif
+#if GS_NT_SHARED
+  // Shared primal: the t1 term, the t0 saves no step reached, and the status, per direction.
+  real yfin[DIM];
+  bool ymoved = false;
+  for (int d = 0; d < DIM; ++d) yfin[d] = s.y[d];
+#if GS_SAVES
+  const int pe0 = s.pend0;
+#endif
+  for (int k = 0; k < GS_NT; ++k) {
+    s.sel(k);
+    const TanCtx* tck = tc + k;
+    bool nostep = false;
+#if GS_DT_REPLAY
+    if (s.hlast > (real)0) {
+      real Dp[4][DIM], Dd[4][DIM];
+      dense_coeffs_full_to(s.u, Dp);
+      dense_coeffs_full_to(s.ud, Dd);
+      const real th = (t1 - s.tlast) / s.hlast, om = (real)1 - th;
+      for (int d = 0; d < DIM; ++d) {
+        const real q = Dp[0][d] + th * (Dp[1][d] + th * Dp[2][d]);
+        const real dpt = Dp[3][d] + ((real)1 - (real)2 * th) * q
+                         + th * om * (Dp[1][d] + (real)2 * th * Dp[2][d]);
+        const real yv = om * s.yprev[d] + th * (s.y[d] + om * q);
+        const real ydv = om * s.ydprev[d] + th * (s.yd[d] + om * (Dd[0][d] + th * (Dd[1][d]
+                         + th * Dd[2][d]))) + GS_T1_TERM(dpt * (tck->t1d / s.hlast));
+        yfin[d] = yv; s.yd[d] = ydv;
+      }
+      ymoved = true;
+    } else if (tck->t1d != (real)0) {
+      nostep = true;
+    }
+#else
+    if (st == 0 && s.hlast > (real)0 && tck->t1d != (real)0) {
+      real Dp[4][DIM];
+      dense_coeffs_full_to(s.u, Dp);
+      for (int d = 0; d < DIM; ++d) {
+        const real dpt = Dp[3][d] - (Dp[0][d] + Dp[1][d] + Dp[2][d]);   // P'(1), contracted
+#if GS_TAN_MUTATE != 5
+        s.yd[d] += dpt * (tck->t1d / s.hlast);
+#else
+        (void)dpt;                    // test-only mutation: the t1 term dropped
+#endif
+      }
+    } else if (st == 0 && s.hlast == (real)0 && tck->t1d != (real)0) {
+      nostep = true;                  // zero steps: the t1 term is undefined (tstatus 3)
+    }
+#endif
+#if GS_SAVES
+    for (s.pend0 = pe0; s.pend0 < s.pend1; ++s.pend0) {   // no step was accepted: tangent unknown
+#if GS_LIVE
+      if (!s.live[s.pend0]) continue;
+#endif
+      for (int c = 0; c < NSRC; ++c) s.dS[((long long)s.pend0 * NSRC + c) * s.sn + s.col] = (real)NAN;
+    }
+#endif
+    bool tfin = true;
+    for (int d = 0; d < DIM; ++d) { yd[(long long)k * DIM + d] = s.yd[d]; tfin = tfin && isfinite(s.yd[d]); }
+    tst[k] = !tfin ? 2 : (nostep ? 3 : (s.tfail > 0 ? 1 : (s.tflo > 0 ? 4 : 0)));
+  }
+  s.sel(0);
+  if (ymoved)
+    for (int d = 0; d < DIM; ++d) s.y[d] = yfin[d];
+  bool fin = true;
+  for (int d = 0; d < DIM; ++d) { y[d] = s.y[d]; fin = fin && isfinite(s.y[d]); }
+  if (st == 0 && !fin) st = 3;
+#else
+#if GS_NT
+  // t1 (the last save) moves with theta: the mesh stays frozen and y_final's tangent takes the
+  // last step's P'(1) t1dot / h, P'(1) = Delta - (D1 + D2 + D3).
+  bool nostep = false;
+#if GS_DT_REPLAY
+  // Replay: y_final is the last step's polynomial at the PASSED t1 (theta = 1 when t1 is the
+  // recorded end), so an FD oracle may perturb t1; its tangent is that polynomial's tangent
+  // plus P'(theta) t1dot / h, the same definition as the frozen-mesh tangent.
+  if (s.hlast > (real)0) {
+    real Dp[4][DIM], Dd[4][DIM];
+    dense_coeffs_full_to(s.u, Dp);
+    dense_coeffs_full_to(s.ud, Dd);
+    const real th = (t1 - s.tlast) / s.hlast, om = (real)1 - th;
+    for (int d = 0; d < DIM; ++d) {
+      const real q = Dp[0][d] + th * (Dp[1][d] + th * Dp[2][d]);
+      const real dpt = Dp[3][d] + ((real)1 - (real)2 * th) * q
+                       + th * om * (Dp[1][d] + (real)2 * th * Dp[2][d]);
+      const real yv = om * s.yprev[d] + th * (s.y[d] + om * q);
+      const real ydv = om * s.ydprev[d] + th * (s.yd[d] + om * (Dd[0][d] + th * (Dd[1][d]
+                       + th * Dd[2][d]))) + GS_T1_TERM(dpt * (tc->t1d / s.hlast));
+      s.y[d] = yv; s.yd[d] = ydv;
+    }
+  } else if (tc->t1d != (real)0) {
+    nostep = true;
+  }
+#else
+  if (st == 0 && s.hlast > (real)0 && tc->t1d != (real)0) {
+    real Dp[4][DIM];
+    dense_coeffs_full_to(s.u, Dp);
+    for (int d = 0; d < DIM; ++d) {
+      const real dpt = Dp[3][d] - (Dp[0][d] + Dp[1][d] + Dp[2][d]);   // P'(1), contracted
+#if GS_TAN_MUTATE != 5
+      s.yd[d] += dpt * (tc->t1d / s.hlast);
+#else
+      (void)dpt;                      // test-only mutation: the t1 term dropped
+#endif
+    }
+  } else if (st == 0 && s.hlast == (real)0 && tc->t1d != (real)0) {
+    nostep = true;                    // zero steps: the t1 term is undefined (tstatus 3)
+  }
+#endif
+#if GS_SAVES
+  for (; s.pend0 < s.pend1; ++s.pend0) {   // no step was accepted: their tangent is unknown
+#if GS_LIVE
+    if (!s.live[s.pend0]) continue;
+#endif
+    for (int c = 0; c < NSRC; ++c) s.dS[((long long)s.pend0 * NSRC + c) * s.sn + s.col] = (real)NAN;
+  }
+#endif
+#endif
+  bool fin = true;
+  for (int d = 0; d < DIM; ++d) { y[d] = s.y[d]; fin = fin && isfinite(s.y[d]); }
+  if (st == 0 && !fin) st = 3;
+#if GS_NT
+  {
+    bool tfin = true;
+    for (int d = 0; d < DIM; ++d) { yd[d] = s.yd[d]; tfin = tfin && isfinite(s.yd[d]); }
+    // 2 non-finite tangent, 3 zero steps with t1dot != 0, 1 a tangent residual failure
+    *tst = !tfin ? 2 : (nostep ? 3 : (s.tfail > 0 ? 1 : (s.tflo > 0 ? 4 : 0)));
+  }
+#endif
+#endif
+#if GS_SAVES && !GS_DT_REPLAY
+  while (s.ptr < s.nsave) {       // saves not reached: beyond t1, or the solve stopped early
+#if GS_LIVE
+    if (!s.live[s.ptr]) { s.emit_zero(s.ptr); ++s.ptr; continue; }
+#endif
+    if (s.ts[s.ptr] > t1) outside = true;
+    s.emit_nan(s.ptr);
+    ++s.ptr;
+  }
+  if (st == 0 && outside) st = 4;
+#endif
+#if GS_STATS
+#if GS_NT
+  if (tc->own) {
+#endif
+  for (int c = 0; c < 8; ++c) sc->cnt[(long long)c * sc->sn + sc->col] = s.st_res[c];
+  sc->cnt[(long long)8 * sc->sn + sc->col] = s.st_piv;
+  sc->tfirst[sc->col] = s.t_res;
+#if GS_NT
+  }
+#endif
+#endif
+  return st;
+}
+
+#ifdef __CUDACC__
+// One thread per trajectory, SoA I/O (column tid). tab is [G, NTAB] in global memory; the thread
+// reads its group's row through tab + group[tid] * NTAB, nothing per group is copied.
+extern "C" __global__ void rodas5p_kernel(
+    const real* __restrict__ y0, const real* __restrict__ p, const real* __restrict__ t0,
+    const real* __restrict__ t1, const real* __restrict__ dt0, const real* __restrict__ rtol,
+    const real* __restrict__ atol, const real* __restrict__ tab, const int* __restrict__ group,
+#if GS_SAVES
+    const real* __restrict__ tsave, const real* __restrict__ srctab, GS_SREAL* __restrict__ S,
+    int nsave, const int* __restrict__ sdst, long long ssn, long long scs,
+#if GS_LIVE
+    const int* __restrict__ live,
+#endif
+#endif
+#if GS_STATS
+    int* __restrict__ stats, real* __restrict__ tfirst,
+#endif
+    real* __restrict__ yf, int* __restrict__ nacc, int* __restrict__ nrej,
+    int* __restrict__ status, GS_TAN_KPARAM GS_DT_KPARAM int n, int max_steps) {
+  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+#if GS_NT_SHARED
+  if (tid >= n) return;
+  {
+    real y[DIM], pl[NPARAM + 1];
+    for (int i = 0; i < DIM; ++i) y[i] = y0[(long long)i * n + tid];
+    for (int c = 0; c < NPARAM; ++c) pl[c] = p[(long long)c * n + tid];
+    const real* tb = (NTAB > 0) ? tab + (long long)group[tid] * (long long)NTAB : tab;
+    real ydk[GS_NT * DIM], pdk[GS_NT][NPARAM + 1];
+    TanCtx tck[GS_NT];
+    int tstk[GS_NT];
+    for (int k = 0; k < GS_NT; ++k) {
+      for (int i = 0; i < DIM; ++i) ydk[k * DIM + i] = dy0[((long long)k * DIM + i) * n + tid];
+      for (int c = 0; c < NPARAM; ++c) pdk[k][c] = dp[((long long)k * GS_PW + c) * n + tid];
+      TanCtx& t_ = tck[k];
+      t_.pd = pdk[k]; t_.own = (k == 0); t_.t1d = dt1[(long long)k * n + tid];
+      t_.tabd = (NTAB > 0) ? dtab + (long long)group[tid] * (long long)NTAB * GS_NT + k : dtab;
+#if GS_SAVES
+      t_.tsd = dtsave + (long long)group[tid] * nsave * GS_NT + k;
+      t_.srowd = dsrctab + (long long)group[tid] * nsave * NSROW * GS_NT + k;
+      t_.dS = dS + (long long)k * nsave * NSRC * n;
+#endif
+#if GS_DT_RECORD || GS_DT_REPLAY
+      t_.rn = n;
+#if GS_SAVES
+      t_.sstep = sstep + tid;
+#else
+      t_.sstep = nullptr;
+#endif
+      t_.rt = rt + tid; t_.rh = rh + tid; t_.rtn = rtn + tid;
+#endif
+#if GS_DT_RECORD
+      t_.maxrec = maxrec;
+#endif
+#if GS_DT_REPLAY
+      t_.nrec = nrec[tid];
+#endif
+      tstk[k] = 0;
+    }
+#if GS_SAVES
+    SaveCtx sv;
+    sv.ts = tsave + (long long)group[tid] * nsave;
+    sv.srow = srctab + (long long)group[tid] * nsave * NSROW;
+    sv.S = S; sv.sn = ssn; sv.col = (long long)(sdst ? sdst[tid] : tid) * scs; sv.nsave = nsave;
+#if GS_LIVE
+    sv.live = live + (long long)group[tid] * nsave;
+#endif
+#endif
+#if GS_STATS
+    StatsCtx sc;
+    sc.cnt = stats; sc.tfirst = tfirst; sc.sn = n; sc.col = tid;
+#endif
+    int na = 0, nr = 0;
+#if GS_SAVES
+    int st = solve_one(y, pl, tb, t0[tid], t1[tid], dt0[tid], rtol[tid], atol[tid], max_steps,
+                       &na, &nr, &sv GS_STATS_ARG, ydk, tck, tstk);
+#else
+    int st = solve_one(y, pl, tb, t0[tid], t1[tid], dt0[tid], rtol[tid], atol[tid], max_steps,
+                       &na, &nr GS_STATS_ARG, ydk, tck, tstk);
+#endif
+    for (int k = 0; k < GS_NT; ++k) {
+      for (int i = 0; i < DIM; ++i) dyf[((long long)k * DIM + i) * n + tid] = ydk[k * DIM + i];
+      tstatus[(long long)k * n + tid] = tstk[k];
+    }
+    for (int i = 0; i < DIM; ++i) yf[(long long)i * n + tid] = y[i];
+    nacc[tid] = na; nrej[tid] = nr; status[tid] = st;
+    return;
+  }
+#endif
+#if GS_NT
+  if (tid >= n * GS_NT) return;
+  const int kdir = tid % GS_NT;     // direction fastest: a trajectory's GS_NT lanes are adjacent
+  tid /= GS_NT;
+#else
+  if (tid >= n) return;
+#endif
+  real y[DIM], pl[NPARAM + 1];
+  for (int i = 0; i < DIM; ++i) y[i] = y0[(long long)i * n + tid];
+  for (int c = 0; c < NPARAM; ++c) pl[c] = p[(long long)c * n + tid];
+  const real* tb = (NTAB > 0) ? tab + (long long)group[tid] * (long long)NTAB : tab;
+#if GS_NT
+  real yd[DIM], pdl[NPARAM + 1];
+  for (int i = 0; i < DIM; ++i) yd[i] = dy0[((long long)kdir * DIM + i) * n + tid];
+  for (int c = 0; c < NPARAM; ++c) pdl[c] = dp[((long long)kdir * GS_PW + c) * n + tid];
+  TanCtx tc;
+  tc.pd = pdl; tc.own = (kdir == 0); tc.t1d = dt1[(long long)kdir * n + tid];
+  tc.tabd = (NTAB > 0) ? dtab + (long long)group[tid] * (long long)NTAB * GS_NT + kdir : dtab;
+#if GS_SAVES
+  tc.tsd = dtsave + (long long)group[tid] * nsave * GS_NT + kdir;
+  tc.srowd = dsrctab + (long long)group[tid] * nsave * NSROW * GS_NT + kdir;
+  tc.dS = dS + (long long)kdir * nsave * NSRC * n;
+#endif
+#if GS_DT_RECORD || GS_DT_REPLAY
+  tc.rn = n;
+#if GS_SAVES
+  tc.sstep = sstep + tid;
+#else
+  tc.sstep = nullptr;
+#endif
+  tc.rt = rt + tid; tc.rh = rh + tid; tc.rtn = rtn + tid;
+#endif
+#if GS_DT_RECORD
+  tc.maxrec = maxrec;
+#endif
+#if GS_DT_REPLAY
+  tc.nrec = nrec[tid];
+#endif
+  int tst = 0;
+#endif
+#if GS_SAVES
+  SaveCtx sv;
+  sv.ts = tsave + (long long)group[tid] * nsave;
+  sv.srow = srctab + (long long)group[tid] * nsave * NSROW;
+  sv.S = S; sv.sn = ssn; sv.col = (long long)(sdst ? sdst[tid] : tid) * scs; sv.nsave = nsave;
+#if GS_LIVE
+  sv.live = live + (long long)group[tid] * nsave;
+#endif
+#endif
+#if GS_STATS
+  StatsCtx sc;
+  sc.cnt = stats; sc.tfirst = tfirst; sc.sn = n; sc.col = tid;
+#endif
+  int na = 0, nr = 0;
+#if GS_SAVES
+  int st = solve_one(y, pl, tb, t0[tid], t1[tid], dt0[tid], rtol[tid], atol[tid], max_steps,
+                     &na, &nr, &sv GS_STATS_ARG GS_TAN_ARG);
+#else
+  int st = solve_one(y, pl, tb, t0[tid], t1[tid], dt0[tid], rtol[tid], atol[tid], max_steps,
+                     &na, &nr GS_STATS_ARG GS_TAN_ARG);
+#endif
+#if GS_NT
+  for (int i = 0; i < DIM; ++i) dyf[((long long)kdir * DIM + i) * n + tid] = yd[i];
+  tstatus[(long long)kdir * n + tid] = tst;
+  if (kdir != 0) return;            // direction 0 owns the primal outputs
+#endif
+  for (int i = 0; i < DIM; ++i) yf[(long long)i * n + tid] = y[i];
+  nacc[tid] = na; nrej[tid] = nr; status[tid] = st;
+}
+#endif
+
+#ifndef __CUDACC__
+// CPU loop over trajectories, shared by the CPU FFI handler and the standalone program.
+inline void solve_all_host(const real* y0, const real* p, const real* t0, const real* t1,
+                           const real* dt0, const real* rtol, const real* atol, const real* tab,
+                           const int* group, real* yf, int* nacc, int* nrej, int* status,
+#if GS_SAVES
+                           long long n, int max_steps, const real* tsave, const real* srctab,
+                           GS_SREAL* S, int nsave, const int* sdst, long long ssn, long long scs
+                           GS_STATS_HPARAM GS_TAN_HPARAM GS_LIVE_HPARAM GS_DT_HPARAM) {
+#else
+                           long long n, int max_steps GS_STATS_HPARAM GS_TAN_HPARAM GS_DT_HPARAM) {
+#endif
+#if GS_NT_SHARED
+  // Shared-primal mapping: one work item per trajectory carries all GS_NT directions (the primal
+  // solved once; each accepted step's tangent taken per direction with the same LU factors).
+  auto gs_sh = [&](long long j) {
+    real y[DIM], pl[NPARAM + 1];
+    for (int i = 0; i < DIM; ++i) y[i] = y0[(long long)i * n + j];
+    for (int c = 0; c < NPARAM; ++c) pl[c] = p[(long long)c * n + j];
+    const real* tb = (NTAB > 0) ? tab + (long long)group[j] * (long long)NTAB : tab;
+    real ydk[GS_NT * DIM], pdk[GS_NT][NPARAM + 1];
+    TanCtx tck[GS_NT];
+    int tstk[GS_NT];
+    for (int k = 0; k < GS_NT; ++k) {
+      for (int i = 0; i < DIM; ++i) ydk[k * DIM + i] = dy0[((long long)k * DIM + i) * n + j];
+      for (int c = 0; c < NPARAM; ++c) pdk[k][c] = dp[((long long)k * GS_PW + c) * n + j];
+      TanCtx& t_ = tck[k];
+      t_.pd = pdk[k]; t_.own = (k == 0); t_.t1d = dt1[(long long)k * n + j];
+      t_.tabd = (NTAB > 0) ? dtab + (long long)group[j] * (long long)NTAB * GS_NT + k : dtab;
+#if GS_SAVES
+      t_.tsd = dtsave + (long long)group[j] * nsave * GS_NT + k;
+      t_.srowd = dsrctab + (long long)group[j] * nsave * NSROW * GS_NT + k;
+      t_.dS = dS + (long long)k * nsave * NSRC * n;
+#endif
+#if GS_DT_RECORD || GS_DT_REPLAY
+      t_.rn = n;
+#if GS_SAVES
+      t_.sstep = sstep + j;
+#else
+      t_.sstep = nullptr;
+#endif
+      t_.rt = rt + j; t_.rh = rh + j; t_.rtn = rtn + j;
+#endif
+#if GS_DT_RECORD
+      t_.maxrec = maxrec;
+#endif
+#if GS_DT_REPLAY
+      t_.nrec = nrec[j];
+#endif
+      tstk[k] = 0;
+    }
+#if GS_SAVES
+    SaveCtx sv;
+    sv.ts = tsave + (long long)group[j] * nsave;
+    sv.srow = srctab + (long long)group[j] * nsave * NSROW;
+    sv.S = S; sv.sn = ssn; sv.col = (long long)(sdst ? sdst[j] : j) * scs; sv.nsave = nsave;
+#if GS_LIVE
+    sv.live = live + (long long)group[j] * nsave;
+#endif
+#endif
+#if GS_STATS
+    StatsCtx sc;
+    sc.cnt = stats; sc.tfirst = tfirst; sc.sn = n; sc.col = j;
+#endif
+    int na = 0, nr = 0;
+#if GS_SAVES
+    int st = solve_one(y, pl, tb, t0[j], t1[j], dt0[j], rtol[j], atol[j], max_steps,
+                       &na, &nr, &sv GS_STATS_ARG, ydk, tck, tstk);
+#else
+    int st = solve_one(y, pl, tb, t0[j], t1[j], dt0[j], rtol[j], atol[j], max_steps,
+                       &na, &nr GS_STATS_ARG, ydk, tck, tstk);
+#endif
+    for (int k = 0; k < GS_NT; ++k) {
+      for (int i = 0; i < DIM; ++i) dyf[((long long)k * DIM + i) * n + j] = ydk[k * DIM + i];
+      tstatus[(long long)k * n + j] = tstk[k];
+    }
+    for (int i = 0; i < DIM; ++i) yf[(long long)i * n + j] = y[i];
+    nacc[j] = na; nrej[j] = nr; status[j] = st;
+  };
+  for (long long j = 0; j < n; ++j) gs_sh(j);   // threaded builds: the work items of gs_run_host
+  return;
+#endif
+  for (long long j = 0; j < n; ++j) {
+#if GS_NT
+   for (int kdir = 0; kdir < GS_NT; ++kdir) {
+#endif
+    real y[DIM], pl[NPARAM + 1];
+    for (int i = 0; i < DIM; ++i) y[i] = y0[(long long)i * n + j];
+    for (int c = 0; c < NPARAM; ++c) pl[c] = p[(long long)c * n + j];
+    const real* tb = (NTAB > 0) ? tab + (long long)group[j] * (long long)NTAB : tab;
+#if GS_NT
+    real yd[DIM], pdl[NPARAM + 1];
+    for (int i = 0; i < DIM; ++i) yd[i] = dy0[((long long)kdir * DIM + i) * n + j];
+    for (int c = 0; c < NPARAM; ++c) pdl[c] = dp[((long long)kdir * GS_PW + c) * n + j];
+    TanCtx tc;
+    tc.pd = pdl; tc.own = (kdir == 0); tc.t1d = dt1[(long long)kdir * n + j];
+    tc.tabd = (NTAB > 0) ? dtab + (long long)group[j] * (long long)NTAB * GS_NT + kdir : dtab;
+#if GS_SAVES
+    tc.tsd = dtsave + (long long)group[j] * nsave * GS_NT + kdir;
+    tc.srowd = dsrctab + (long long)group[j] * nsave * NSROW * GS_NT + kdir;
+    tc.dS = dS + (long long)kdir * nsave * NSRC * n;
+#endif
+#if GS_DT_RECORD || GS_DT_REPLAY
+    tc.rn = n;
+#if GS_SAVES
+    tc.sstep = sstep + j;
+#else
+    tc.sstep = nullptr;
+#endif
+    tc.rt = rt + j; tc.rh = rh + j; tc.rtn = rtn + j;
+#endif
+#if GS_DT_RECORD
+    tc.maxrec = maxrec;
+#endif
+#if GS_DT_REPLAY
+    tc.nrec = nrec[j];
+#endif
+    int tst = 0;
+#endif
+#if GS_SAVES
+    SaveCtx sv;
+    sv.ts = tsave + (long long)group[j] * nsave;
+    sv.srow = srctab + (long long)group[j] * nsave * NSROW;
+    sv.S = S; sv.sn = ssn; sv.col = (long long)(sdst ? sdst[j] : j) * scs; sv.nsave = nsave;
+#if GS_LIVE
+    sv.live = live + (long long)group[j] * nsave;
+#endif
+#endif
+#if GS_STATS
+    StatsCtx sc;
+    sc.cnt = stats; sc.tfirst = tfirst; sc.sn = n; sc.col = j;
+#endif
+    int na = 0, nr = 0;
+#if GS_SAVES
+    int st = solve_one(y, pl, tb, t0[j], t1[j], dt0[j], rtol[j], atol[j], max_steps, &na, &nr,
+                       &sv GS_STATS_ARG GS_TAN_ARG);
+#else
+    int st = solve_one(y, pl, tb, t0[j], t1[j], dt0[j], rtol[j], atol[j], max_steps, &na, &nr GS_STATS_ARG GS_TAN_ARG);
+#endif
+#if GS_NT
+    for (int i = 0; i < DIM; ++i) dyf[((long long)kdir * DIM + i) * n + j] = yd[i];
+    tstatus[(long long)kdir * n + j] = tst;
+    if (kdir == 0) {                  // direction 0 owns the primal outputs
+#endif
+    for (int i = 0; i < DIM; ++i) yf[(long long)i * n + j] = y[i];
+    nacc[j] = na; nrej[j] = nr; status[j] = st;
+#if GS_NT
+    }
+   }
+#endif
+  }
+}
+
+// Controller conformance entry (tests only): drives the compiled controller with a prescribed
+// sequence of (finite flag, scaled error) per attempt and records, per attempt, the time, the
+// attempted step, the decision, the proposed next step and the two controller-history values
+// after the decision. The sequence repeats its last entry if the controller asks for more.
+struct SeqStepper {
+  const double* e; const int* okv; int n_e; int m;
+  double *ot, *oh, *odt, *oh0, *oh1; int* okeep; int cap;
+  double tcur, hcur;
+  HD bool attempt(real t, real h, real* enorm) {
+    int i = (m < n_e) ? m : n_e - 1;
+    tcur = t; hcur = h;
+    *enorm = e[i];
+    return okv[i] != 0;
+  }
+#if GS_SAVES
+  HD void accept(real, real, real) {}
+#else
+  HD void accept() {}
+#endif
+  HD void trace(int keep, real dt_next, real h0, real h1) {
+    if (m < cap) { ot[m] = tcur; oh[m] = hcur; okeep[m] = keep; odt[m] = dt_next;
+                   oh0[m] = h0; oh1[m] = h1; }
+    ++m;
+  }
+};
+
+extern "C" int gs_rodas5p_ctrl_seq(const double* errs, const int* oks, int n_e, double t0,
+                                   double t1, double dt0, int max_steps, double* out_t,
+                                   double* out_h, int* out_keep, double* out_dt, double* out_h0,
+                                   double* out_h1, int cap, int* out_counts) {
+  SeqStepper s;
+  s.e = errs; s.okv = oks; s.n_e = n_e; s.m = 0;
+  s.ot = out_t; s.oh = out_h; s.odt = out_dt; s.oh0 = out_h0; s.oh1 = out_h1; s.okeep = out_keep;
+  s.cap = cap; s.tcur = 0; s.hcur = 0;
+  int na = 0, nr = 0;
+  int st = drive(s, (real)t0, (real)t1, (real)dt0, max_steps, &na, &nr);
+  out_counts[0] = na; out_counts[1] = nr; out_counts[2] = st; out_counts[3] = s.m;
+  return st;
+}
+
+#if GS_SAVES
+// Dense-output entry (tests only, builds with saves): one attempted step from (t, y) with step h,
+// then the continuous extension at nt values of theta, out[k * DIM + d]; also y_next. Returns the
+// stepper's flag (see Rodas5PStep). tab is this trajectory's table row (or a dummy).
+extern "C" int gs_rodas5p_dense_one(const double* y, const double* p, const double* tab,
+                                    double t, double h, const double* thetas, int nt,
+                                    double* out, double* ynext) {
+#if GS_STATS
+  int fc = 0;
+#endif
+#if GS_NT
+  real ynew[DIM], err[DIM], D[8][DIM], vv[NSLOT], vmm[NNZ_M];
+  bool r = rodas5p_attempt((real)t, y, (real)h, p, tab, ynew, err, D, vv, vmm GS_FC_ARG);
+  dense_coeffs_inplace(D);
+#elif GS_U_STEPPER
+  real ynew[DIM], err[DIM], D[8][DIM];
+  bool r = rodas5p_attempt((real)t, y, (real)h, p, tab, ynew, err, D GS_FC_ARG);
+  dense_coeffs_inplace(D);
+#else
+  real ynew[DIM], err[DIM], D[3][DIM];
+  bool r = rodas5p_attempt((real)t, y, (real)h, p, tab, ynew, err, D, true GS_FC_ARG);
+#endif
+  for (int d = 0; d < DIM; ++d) ynext[d] = ynew[d];
+  for (int k = 0; k < nt; ++k) dense_point(y, ynew, D, (real)thetas[k], out + (long long)k * DIM);
+  return r ? 1 : 0;
+}
+#endif
+#endif  // !__CUDACC__
+
+// ---- XLA typed-FFI handler `Rodas5PFwd` (jax.ffi), same symbol on CPU and CUDA.
+// Args: y0[D,n], p[Pw,n], t0[n], t1[n], dt0[n], rtol[n], atol[n] (f64), tab[G,Lw] (f64),
+// group[n] (s32) [, tsave[G,NSAVE], srctab[G,NSAVE*NSROW], sdst[n or 0] (s32) with saves].
+// Rets: yf[D,n], n_acc[n], n_rej[n], status[n] (s32) [, S[NSAVE*NSRC,n] or S(n,NSAVE,NSRC) with saves].
+// Attrs: max_steps, block.
+// Pw = max(NPARAM, 1) and Lw = max(NTAB, 1) keep the buffers well-formed. Forward only. ----
+#ifdef GRADSOLVE_FFI
+#include "xla/ffi/api/ffi.h"
+namespace ffi = xla::ffi;
+// With saves the handler takes tsave[G, NSAVE], srctab[G, NSAVE * NSROW] and sdst[n or 0] (s32) after
+// group, and returns S after status. NSAVE is a run-time size (read from tsave). The layout of S is read from
+// its rank: [NSAVE * NSRC, n] (rank 2, the kernel's SoA) or (n, NSAVE, NSRC) (rank 3, the caller's layout, C
+// order); dS[NT, ...] (tangent builds) takes the same layout, one rank more. Kernel column i writes row sdst[i] of
+// the output (its column in the SoA layout), or row i when sdst is empty. Every store keeps its address
+// expression S[(j NSRC + c) sn + col]; only sn and col differ (gs_save_layout).
+#if GS_SAVES
+  #define GS_SAVE_ARGS .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>() \
+      .Arg<ffi::Buffer<ffi::S32>>()
+struct GsSaveLayout { const int* dst; long long sn, cs; };
+// nullptr if S's dims are one of the two layouts and sdst has 0 or n entries; else the reason.
+template <class Dims>
+inline const char* gs_save_layout(Dims ds, long long n, long long nsave, long long ndst, GsSaveLayout* L) {
+  if (ndst != 0 && ndst != n) return "sdst must have 0 or n entries";
+  if (ds.size() == 2 && ds[0] == nsave * NSRC && ds[1] == n) { L->sn = n; L->cs = 1; return nullptr; }
+  if (ds.size() == 3 && ds[0] == n && ds[1] == nsave && ds[2] == NSRC) {
+    L->sn = 1; L->cs = nsave * NSRC; return nullptr;
+  }
+  return "S must be [NSAVE * NSRC, n] or (n, NSAVE, NSRC)";
+}
+  #define GS_SAVE_RETS .Ret<ffi::Buffer<GS_SRC_FFI>>()
+#if GS_LIVE
+  #define GS_LIVE_ARGS .Arg<ffi::Buffer<ffi::S32>>()
+  #define GS_LIVE_FARG ffi::Buffer<ffi::S32> live,
+  #define GS_LIVE_KCALL live.typed_data(),
+  #define GS_LIVE_HCALL , live.typed_data()
+#else
+  #define GS_LIVE_ARGS
+  #define GS_LIVE_FARG
+  #define GS_LIVE_KCALL
+  #define GS_LIVE_HCALL
+#endif
+#else
+  #define GS_SAVE_ARGS
+  #define GS_SAVE_RETS
+  #define GS_LIVE_ARGS
+#endif
+// With safeguard statistics the handler also returns counts[9, n] (s32) and tfirst[n] (f64).
+#if GS_STATS
+  #define GS_STATS_RETS .Ret<ffi::Buffer<ffi::S32>>().Ret<ffi::Buffer<@FFI_DTYPE@>>()
+#else
+  #define GS_STATS_RETS
+#endif
+// With GS_NT tangent directions the handler also takes dy0[NT,D,n], dp[NT,Pw,n],
+// dtab[G,Lw,NT] (interleaved) [, dtsave[G,NSAVE,NT], dsrctab[G,NSAVE*NSROW,NT] with saves],
+// dt1[NT,n], and returns dyf[NT,D,n] [, dS[NT,NSAVE*NSRC,n] with saves], tstatus[NT,n] (s32).
+#if GS_NT && GS_SAVES
+  #define GS_TAN_FARGS ffi::Buffer<@FFI_DTYPE@> dy0, ffi::Buffer<@FFI_DTYPE@> dp, \
+      ffi::Buffer<@FFI_DTYPE@> dtab, ffi::Buffer<@FFI_DTYPE@> dtsave, \
+      ffi::Buffer<@FFI_DTYPE@> dsrctab, ffi::Buffer<@FFI_DTYPE@> dt1,
+  #define GS_TAN_FRETS ffi::ResultBuffer<@FFI_DTYPE@> dyf, ffi::ResultBuffer<@FFI_DTYPE@> dS, \
+      ffi::ResultBuffer<ffi::S32> tstatus,
+  #define GS_TAN_ARGS .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>() \
+      .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>() \
+      .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+  #define GS_TAN_RETS .Ret<ffi::Buffer<@FFI_DTYPE@>>().Ret<ffi::Buffer<@FFI_DTYPE@>>() \
+      .Ret<ffi::Buffer<ffi::S32>>()
+  #define GS_TAN_KCALL dy0.typed_data(), dp.typed_data(), dtab.typed_data(), \
+      dtsave.typed_data(), dsrctab.typed_data(), dt1.typed_data(), dyf->typed_data(), \
+      dS->typed_data(), tstatus->typed_data(),
+  #define GS_TAN_HCALL , dy0.typed_data(), dp.typed_data(), dtab.typed_data(), \
+      dtsave.typed_data(), dsrctab.typed_data(), dt1.typed_data(), dyf->typed_data(), \
+      dS->typed_data(), tstatus->typed_data()
+#elif GS_NT
+  #define GS_TAN_FARGS ffi::Buffer<@FFI_DTYPE@> dy0, ffi::Buffer<@FFI_DTYPE@> dp, \
+      ffi::Buffer<@FFI_DTYPE@> dtab, ffi::Buffer<@FFI_DTYPE@> dt1,
+  #define GS_TAN_FRETS ffi::ResultBuffer<@FFI_DTYPE@> dyf, ffi::ResultBuffer<ffi::S32> tstatus,
+  #define GS_TAN_ARGS .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>() \
+      .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+  #define GS_TAN_RETS .Ret<ffi::Buffer<@FFI_DTYPE@>>().Ret<ffi::Buffer<ffi::S32>>()
+  #define GS_TAN_KCALL dy0.typed_data(), dp.typed_data(), dtab.typed_data(), \
+      dt1.typed_data(), dyf->typed_data(), tstatus->typed_data(),
+  #define GS_TAN_HCALL , dy0.typed_data(), dp.typed_data(), dtab.typed_data(), \
+      dt1.typed_data(), dyf->typed_data(), tstatus->typed_data()
+#else
+  #define GS_TAN_FARGS
+  #define GS_TAN_FRETS
+  #define GS_TAN_ARGS
+  #define GS_TAN_RETS
+  #define GS_TAN_KCALL
+  #define GS_TAN_HCALL
+#endif
+// Frozen-mesh oracle modes: record returns rt, rh, rtn[MAXREC, n] (f64) [, sstep[NSAVE, n]
+// (s32)]; replay takes rt, rh, rtn[MAXREC, n], nrec[n] (s32) [, sstep[NSAVE, n]].
+#if GS_DT_RECORD
+#if GS_SAVES
+  #define GS_DT_FRETS ffi::ResultBuffer<@FFI_DTYPE@> rt, ffi::ResultBuffer<@FFI_DTYPE@> rh, \
+      ffi::ResultBuffer<@FFI_DTYPE@> rtn, ffi::ResultBuffer<ffi::S32> sstep,
+  #define GS_DT_RETS .Ret<ffi::Buffer<@FFI_DTYPE@>>().Ret<ffi::Buffer<@FFI_DTYPE@>>() \
+      .Ret<ffi::Buffer<@FFI_DTYPE@>>().Ret<ffi::Buffer<ffi::S32>>()
+  #define GS_DT_KCALL rt->typed_data(), rh->typed_data(), rtn->typed_data(), \
+      (int)rt->dimensions().front(), sstep->typed_data(),
+  #define GS_DT_HCALL , rt->typed_data(), rh->typed_data(), rtn->typed_data(), \
+      (int)rt->dimensions().front(), sstep->typed_data()
+#else
+  #define GS_DT_FRETS ffi::ResultBuffer<@FFI_DTYPE@> rt, ffi::ResultBuffer<@FFI_DTYPE@> rh, \
+      ffi::ResultBuffer<@FFI_DTYPE@> rtn,
+  #define GS_DT_RETS .Ret<ffi::Buffer<@FFI_DTYPE@>>().Ret<ffi::Buffer<@FFI_DTYPE@>>() \
+      .Ret<ffi::Buffer<@FFI_DTYPE@>>()
+  #define GS_DT_KCALL rt->typed_data(), rh->typed_data(), rtn->typed_data(), \
+      (int)rt->dimensions().front(),
+  #define GS_DT_HCALL , rt->typed_data(), rh->typed_data(), rtn->typed_data(), \
+      (int)rt->dimensions().front()
+#endif
+  #define GS_DT_FARGS
+  #define GS_DT_ARGS
+#elif GS_DT_REPLAY
+#if GS_SAVES
+  #define GS_DT_FARGS ffi::Buffer<@FFI_DTYPE@> rt, ffi::Buffer<@FFI_DTYPE@> rh, \
+      ffi::Buffer<@FFI_DTYPE@> rtn, ffi::Buffer<ffi::S32> nrec, ffi::Buffer<ffi::S32> sstep,
+  #define GS_DT_ARGS .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>() \
+      .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<ffi::S32>>().Arg<ffi::Buffer<ffi::S32>>()
+  #define GS_DT_KCALL rt.typed_data(), rh.typed_data(), rtn.typed_data(), nrec.typed_data(), \
+      sstep.typed_data(),
+  #define GS_DT_HCALL , rt.typed_data(), rh.typed_data(), rtn.typed_data(), \
+      nrec.typed_data(), sstep.typed_data()
+#else
+  #define GS_DT_FARGS ffi::Buffer<@FFI_DTYPE@> rt, ffi::Buffer<@FFI_DTYPE@> rh, \
+      ffi::Buffer<@FFI_DTYPE@> rtn, ffi::Buffer<ffi::S32> nrec,
+  #define GS_DT_ARGS .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>() \
+      .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<ffi::S32>>()
+  #define GS_DT_KCALL rt.typed_data(), rh.typed_data(), rtn.typed_data(), nrec.typed_data(),
+  #define GS_DT_HCALL , rt.typed_data(), rh.typed_data(), rtn.typed_data(), nrec.typed_data()
+#endif
+  #define GS_DT_FRETS
+  #define GS_DT_RETS
+#else
+  #define GS_DT_FARGS
+  #define GS_DT_FRETS
+  #define GS_DT_ARGS
+  #define GS_DT_RETS
+  #define GS_DT_KCALL
+  #define GS_DT_HCALL
+#endif
+
+#ifdef __CUDACC__
+ffi::Error Rodas5PFwdImpl(cudaStream_t stream,
+                          ffi::Buffer<@FFI_DTYPE@> y0, ffi::Buffer<@FFI_DTYPE@> p,
+                          ffi::Buffer<@FFI_DTYPE@> t0, ffi::Buffer<@FFI_DTYPE@> t1,
+                          ffi::Buffer<@FFI_DTYPE@> dt0, ffi::Buffer<@FFI_DTYPE@> rtol,
+                          ffi::Buffer<@FFI_DTYPE@> atol, ffi::Buffer<@FFI_DTYPE@> tab,
+                          ffi::Buffer<ffi::S32> group,
+#if GS_SAVES
+                          ffi::Buffer<@FFI_DTYPE@> tsave, ffi::Buffer<@FFI_DTYPE@> srctab,
+                          ffi::Buffer<ffi::S32> sdst, GS_LIVE_FARG
+#endif
+                          GS_TAN_FARGS
+                          GS_DT_FARGS
+                          ffi::ResultBuffer<@FFI_DTYPE@> yf, ffi::ResultBuffer<ffi::S32> nacc,
+                          ffi::ResultBuffer<ffi::S32> nrej, ffi::ResultBuffer<ffi::S32> status,
+#if GS_SAVES
+                          ffi::ResultBuffer<GS_SRC_FFI> S,
+#endif
+#if GS_STATS
+                          ffi::ResultBuffer<ffi::S32> stats, ffi::ResultBuffer<@FFI_DTYPE@> tfirst,
+#endif
+                          GS_TAN_FRETS
+                          GS_DT_FRETS
+                          int64_t max_steps, int64_t block) {
+  long long n = (long long)t0.dimensions().back();
+#if GS_SAVES
+  GsSaveLayout sl;
+  {
+    const long long nd = (long long)sdst.element_count();
+    const char* why = gs_save_layout(S->dimensions(), n, (long long)tsave.dimensions().back(), nd, &sl);
+#if GS_NT
+    if (!why && dS->dimensions().size() != S->dimensions().size() + 1) why = "dS must have the layout of S";
+#endif
+    if (why) return ffi::Error::InvalidArgument(std::string("Rodas5PFwd: ") + why);
+    sl.dst = nd ? sdst.typed_data() : nullptr;
+  }
+#endif
+  int bs = block > 0 ? (int)block : 128;
+#if GS_NT_SHARED
+  int grid = (int)((n + bs - 1) / bs);           // shared primal: one thread per trajectory
+#elif GS_NT
+  int grid = (int)((n * GS_NT + bs - 1) / bs);   // one thread per (trajectory, direction)
+#else
+  int grid = (int)((n + bs - 1) / bs);
+#endif
+  if (n > 0)
+    rodas5p_kernel<<<grid, bs, 0, stream>>>(
+        y0.typed_data(), p.typed_data(), t0.typed_data(), t1.typed_data(), dt0.typed_data(),
+        rtol.typed_data(), atol.typed_data(), tab.typed_data(), group.typed_data(),
+#if GS_SAVES
+        tsave.typed_data(), srctab.typed_data(), S->typed_data(),
+        (int)tsave.dimensions().back(), sl.dst, sl.sn, sl.cs, GS_LIVE_KCALL
+#endif
+#if GS_STATS
+        stats->typed_data(), tfirst->typed_data(),
+#endif
+        yf->typed_data(), nacc->typed_data(), nrej->typed_data(), status->typed_data(),
+        GS_TAN_KCALL GS_DT_KCALL (int)n, (int)max_steps);
+  cudaError_t e = cudaGetLastError();
+  if (e != cudaSuccess) return ffi::Error::Internal(std::string("CUDA: ") + cudaGetErrorString(e));
+  return ffi::Error::Success();
+}
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    Rodas5PFwd, Rodas5PFwdImpl,
+    ffi::Ffi::Bind().Ctx<ffi::PlatformStream<cudaStream_t>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        GS_SAVE_ARGS
+        GS_LIVE_ARGS
+        GS_TAN_ARGS
+        GS_DT_ARGS
+        .Ret<ffi::Buffer<@FFI_DTYPE@>>().Ret<ffi::Buffer<ffi::S32>>()
+        .Ret<ffi::Buffer<ffi::S32>>().Ret<ffi::Buffer<ffi::S32>>()
+        GS_SAVE_RETS
+        GS_STATS_RETS
+        GS_TAN_RETS
+        GS_DT_RETS
+        .Attr<int64_t>("max_steps").Attr<int64_t>("block"));
+#else   // CPU FFI handler (host loop): the CPU validation target
+ffi::Error Rodas5PFwdImpl(ffi::Buffer<@FFI_DTYPE@> y0, ffi::Buffer<@FFI_DTYPE@> p,
+                          ffi::Buffer<@FFI_DTYPE@> t0, ffi::Buffer<@FFI_DTYPE@> t1,
+                          ffi::Buffer<@FFI_DTYPE@> dt0, ffi::Buffer<@FFI_DTYPE@> rtol,
+                          ffi::Buffer<@FFI_DTYPE@> atol, ffi::Buffer<@FFI_DTYPE@> tab,
+                          ffi::Buffer<ffi::S32> group,
+#if GS_SAVES
+                          ffi::Buffer<@FFI_DTYPE@> tsave, ffi::Buffer<@FFI_DTYPE@> srctab,
+                          ffi::Buffer<ffi::S32> sdst, GS_LIVE_FARG
+#endif
+                          GS_TAN_FARGS
+                          GS_DT_FARGS
+                          ffi::ResultBuffer<@FFI_DTYPE@> yf, ffi::ResultBuffer<ffi::S32> nacc,
+                          ffi::ResultBuffer<ffi::S32> nrej, ffi::ResultBuffer<ffi::S32> status,
+#if GS_SAVES
+                          ffi::ResultBuffer<GS_SRC_FFI> S,
+#endif
+#if GS_STATS
+                          ffi::ResultBuffer<ffi::S32> stats, ffi::ResultBuffer<@FFI_DTYPE@> tfirst,
+#endif
+                          GS_TAN_FRETS
+                          GS_DT_FRETS
+                          int64_t max_steps, int64_t block) {
+  (void)block;
+  long long n = (long long)t0.dimensions().back();
+#if GS_SAVES
+  GsSaveLayout sl;
+  {
+    const long long nd = (long long)sdst.element_count();
+    const char* why = gs_save_layout(S->dimensions(), n, (long long)tsave.dimensions().back(), nd, &sl);
+#if GS_NT
+    if (!why && dS->dimensions().size() != S->dimensions().size() + 1) why = "dS must have the layout of S";
+#endif
+    if (why) return ffi::Error::InvalidArgument(std::string("Rodas5PFwd: ") + why);
+    sl.dst = nd ? sdst.typed_data() : nullptr;
+  }
+#endif
+  solve_all_host(y0.typed_data(), p.typed_data(), t0.typed_data(), t1.typed_data(),
+                 dt0.typed_data(), rtol.typed_data(), atol.typed_data(), tab.typed_data(),
+                 group.typed_data(), yf->typed_data(), nacc->typed_data(), nrej->typed_data(),
+#if GS_SAVES
+                 status->typed_data(), n, (int)max_steps,
+                 tsave.typed_data(), srctab.typed_data(), S->typed_data(),
+                 (int)tsave.dimensions().back(), sl.dst, sl.sn, sl.cs
+                 GS_STATS_HCALL GS_TAN_HCALL GS_LIVE_HCALL GS_DT_HCALL);
+#else
+                 status->typed_data(), n, (int)max_steps GS_STATS_HCALL GS_TAN_HCALL GS_DT_HCALL);
+#endif
+  return ffi::Error::Success();
+}
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    Rodas5PFwd, Rodas5PFwdImpl,
+    ffi::Ffi::Bind()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<ffi::S32>>()
+        GS_SAVE_ARGS
+        GS_LIVE_ARGS
+        GS_TAN_ARGS
+        GS_DT_ARGS
+        .Ret<ffi::Buffer<@FFI_DTYPE@>>().Ret<ffi::Buffer<ffi::S32>>()
+        .Ret<ffi::Buffer<ffi::S32>>().Ret<ffi::Buffer<ffi::S32>>()
+        GS_SAVE_RETS
+        GS_STATS_RETS
+        GS_TAN_RETS
+        GS_DT_RETS
+        .Attr<int64_t>("max_steps").Attr<int64_t>("block"));
+
+// One-step debug handler `Rodas5PStep` (CPU only): exactly one attempted step per column.
+// Args: y[D,n], p[Pw,n], t[n], h[n], rtol[n], atol[n], tab[G,Lw], group[n].
+// Rets: y_next[D,n], err[D,n], enorm[n] (the compiled controller's scaled norm), ok[n] (s32,
+// the stepper's return value: finiteness for gradsolve, LU check for gravitax).
+ffi::Error Rodas5PStepImpl(ffi::Buffer<@FFI_DTYPE@> y, ffi::Buffer<@FFI_DTYPE@> p,
+                           ffi::Buffer<@FFI_DTYPE@> t, ffi::Buffer<@FFI_DTYPE@> h,
+                           ffi::Buffer<@FFI_DTYPE@> rtol, ffi::Buffer<@FFI_DTYPE@> atol,
+                           ffi::Buffer<@FFI_DTYPE@> tab, ffi::Buffer<ffi::S32> group,
+                           ffi::ResultBuffer<@FFI_DTYPE@> ynew, ffi::ResultBuffer<@FFI_DTYPE@> err,
+                           ffi::ResultBuffer<@FFI_DTYPE@> enorm, ffi::ResultBuffer<ffi::S32> ok) {
+  long long n = (long long)t.dimensions().back();
+  const real* yp = y.typed_data(); const real* pp = p.typed_data();
+  const real* tb0 = tab.typed_data(); const int* gp = group.typed_data();
+  for (long long j = 0; j < n; ++j) {
+    TrajStepper s;
+    real pl[NPARAM + 1];
+    for (int i = 0; i < DIM; ++i) s.y[i] = yp[(long long)i * n + j];
+    for (int c = 0; c < NPARAM; ++c) pl[c] = pp[(long long)c * n + j];
+    s.p = pl;
+    s.tab = (NTAB > 0) ? tb0 + (long long)gp[j] * (long long)NTAB : tb0;
+    s.rtol = rtol.typed_data()[j]; s.atol = atol.typed_data()[j];
+    real en;
+    bool r = s.attempt(t.typed_data()[j], h.typed_data()[j], &en);
+    for (int i = 0; i < DIM; ++i) {
+      ynew->typed_data()[(long long)i * n + j] = s.ynew[i];
+      err->typed_data()[(long long)i * n + j] = s.err[i];
+    }
+    enorm->typed_data()[j] = en;
+    ok->typed_data()[j] = r ? 1 : 0;
+  }
+  return ffi::Error::Success();
+}
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    Rodas5PStep, Rodas5PStepImpl,
+    ffi::Ffi::Bind()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<ffi::S32>>()
+        .Ret<ffi::Buffer<@FFI_DTYPE@>>().Ret<ffi::Buffer<@FFI_DTYPE@>>()
+        .Ret<ffi::Buffer<@FFI_DTYPE@>>().Ret<ffi::Buffer<ffi::S32>>());
+
+#if GS_NT
+// One-step tangent debug handler `Rodas5PStepTan` (CPU only, tests): one attempted step per
+// column, then its tangent along each of the GS_NT directions, as if the step were accepted.
+// Args: y[D,n], p[Pw,n], t[n], h[n], tab[G,Lw], group[n], dy[NT,D,n], dp[NT,Pw,n],
+// dtab[G,Lw,NT] (interleaved). Rets: y_next[D,n], dy_next[NT,D,n], ok[n] (s32, the attempt's
+// flag), tok[NT,n] (s32, 1 when every tangent solve passed the residual test).
+ffi::Error Rodas5PStepTanImpl(ffi::Buffer<@FFI_DTYPE@> y, ffi::Buffer<@FFI_DTYPE@> p,
+                              ffi::Buffer<@FFI_DTYPE@> t, ffi::Buffer<@FFI_DTYPE@> h,
+                              ffi::Buffer<@FFI_DTYPE@> tab, ffi::Buffer<ffi::S32> group,
+                              ffi::Buffer<@FFI_DTYPE@> dy, ffi::Buffer<@FFI_DTYPE@> dp,
+                              ffi::Buffer<@FFI_DTYPE@> dtab,
+                              ffi::ResultBuffer<@FFI_DTYPE@> ynew,
+                              ffi::ResultBuffer<@FFI_DTYPE@> dynew,
+                              ffi::ResultBuffer<ffi::S32> ok, ffi::ResultBuffer<ffi::S32> tok) {
+  long long n = (long long)t.dimensions().back();
+  const real* yp = y.typed_data(); const real* pp = p.typed_data();
+  const real* tb0 = tab.typed_data(); const int* gp = group.typed_data();
+  const real* dyp = dy.typed_data(); const real* dpp = dp.typed_data();
+  const real* dtb0 = dtab.typed_data();
+  for (long long j = 0; j < n; ++j) {
+    TrajStepper s;
+    real pl[NPARAM + 1];
+    for (int i = 0; i < DIM; ++i) s.y[i] = yp[(long long)i * n + j];
+    for (int c = 0; c < NPARAM; ++c) pl[c] = pp[(long long)c * n + j];
+    s.p = pl;
+    s.tab = (NTAB > 0) ? tb0 + (long long)gp[j] * (long long)NTAB : tb0;
+    s.rtol = (real)1; s.atol = (real)1;
+    real en;
+    bool r = s.attempt(t.typed_data()[j], h.typed_data()[j], &en);
+    for (int i = 0; i < DIM; ++i) ynew->typed_data()[(long long)i * n + j] = s.ynew[i];
+    ok->typed_data()[j] = r ? 1 : 0;
+    for (int k = 0; k < GS_NT; ++k) {
+      real ydl[DIM], pdl[NPARAM + 1], udl[8][DIM];
+      for (int i = 0; i < DIM; ++i) ydl[i] = dyp[((long long)k * DIM + i) * n + j];
+      for (int c = 0; c < NPARAM; ++c) pdl[c] = dpp[((long long)k * GS_PW + c) * n + j];
+      const real* tbd = (NTAB > 0) ? dtb0 + (long long)gp[j] * (long long)NTAB * GS_NT + k : dtb0;
+      bool tk = tangent_step(t.typed_data()[j], h.typed_data()[j], s.y, s.u, s.v, s.vm, pl, pdl,
+                             s.tab, tbd, ydl, udl) != 0;
+      for (int i = 0; i < DIM; ++i) dynew->typed_data()[((long long)k * DIM + i) * n + j] = ydl[i];
+      tok->typed_data()[(long long)k * n + j] = tk ? 1 : 0;
+    }
+  }
+  return ffi::Error::Success();
+}
+XLA_FFI_DEFINE_HANDLER_SYMBOL(
+    Rodas5PStepTan, Rodas5PStepTanImpl,
+    ffi::Ffi::Bind()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<ffi::S32>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>().Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Arg<ffi::Buffer<@FFI_DTYPE@>>()
+        .Ret<ffi::Buffer<@FFI_DTYPE@>>().Ret<ffi::Buffer<@FFI_DTYPE@>>()
+        .Ret<ffi::Buffer<ffi::S32>>().Ret<ffi::Buffer<ffi::S32>>());
+#endif
+#endif  // __CUDACC__
+#endif  // GRADSOLVE_FFI
+
+#ifdef GRADSOLVE_HOST_MAIN
+// Standalone host program (CPU check, no tables): stdin "D P n max_steps", then per trajectory
+// "t0 t1 dt0 rtol atol y0[0..D-1] p[0..P-1]"; stdout per trajectory "yf[0..D-1] n_acc n_rej status".
+int main() {
+  int D, P, n, max_steps;
+  if (scanf("%d %d %d %d", &D, &P, &n, &max_steps) != 4) return 1;
+  if (D != DIM || P != NPARAM) { fprintf(stderr, "D/P mismatch\n"); return 2; }
+#if GS_SAVES || GS_STATS
+  fprintf(stderr, "the standalone program has no saves or safeguard statistics\n"); return 5;
+#endif
+#if GS_NT
+  fprintf(stderr, "the standalone program has no tangents\n"); return 5;
+#endif
+  if (NTAB > 0) { fprintf(stderr, "the standalone program does not read tables\n"); return 5; }
+  for (int j = 0; j < n; ++j) {
+    double t0, t1, dt0, rtol, atol;
+    if (scanf("%lf %lf %lf %lf %lf", &t0, &t1, &dt0, &rtol, &atol) != 5) return 3;
+    real y[DIM], p[NPARAM + 1], tb[1] = {(real)0};
+    for (int i = 0; i < DIM; ++i) { double v; if (scanf("%lf", &v) != 1) return 3; y[i] = (real)v; }
+    for (int c = 0; c < NPARAM; ++c) { double v; if (scanf("%lf", &v) != 1) return 3; p[c] = (real)v; }
+    int na = 0, nr = 0;
+#if GS_SAVES
+    SaveCtx sv;
+#if GS_STATS
+    StatsCtx sc;
+#endif
+    int st = solve_one(y, p, tb, (real)t0, (real)t1, (real)dt0, (real)rtol, (real)atol, max_steps,
+                       &na, &nr, &sv GS_STATS_ARG);
+#else
+#if GS_STATS
+    StatsCtx sc;
+#endif
+    int st = solve_one(y, p, tb, (real)t0, (real)t1, (real)dt0, (real)rtol, (real)atol, max_steps,
+                       &na, &nr GS_STATS_ARG);
+#endif
+    for (int i = 0; i < DIM; ++i) printf("%.17e ", (double)y[i]);
+    printf("%d %d %d\n", na, nr, st);
+  }
+  return 0;
+}
+#endif

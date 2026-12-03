@@ -80,6 +80,14 @@ name = "warp_ode"
 # fires for device cuda/gpu.
 _GPU_VEC_DIM_CEILING = 64
 
+# Per-tableau register-vector ceiling. The Vern7 body holds ~14 live vecD per thread (k0..k9,
+# y, y7, e, the field's output vector) against the Tsit5 body's ~12, so 28*D 32-bit registers
+# at f64 reaches the 255-register cap sooner; 48 = 64 * 12/14 rounded down. The constant guards
+# the uncatchable CUDA process-abort at large D, not ordinary local-memory spill; the true
+# ceiling per tableau is set from the ptxas register report on the target GPU.
+# ``_GPU_VEC_DIM_CEILING`` above is kept untouched because tests/test_dispatch.py pins it.
+_GPU_VEC_DIM_CEILING_BY_TABLEAU = {"tsit5": 64, "vern7": 48}
+
 try:
     import warp as wp
 
@@ -98,7 +106,7 @@ except ImportError:  # warp-less env: degrade to the stub instead of breaking th
     _WARP_AVAILABLE = False
 
 
-def _precision_spec(field_key, D, precision, vecp_P=None):
+def _precision_spec(field_key, D, precision, vecp_P=None, tableau="tsit5"):
     """(np_dtype, wp_scalar, wp_vec, kernel) for ``(field_key, D, precision)``.
 
     Thin adapter over ``_warp_kernel._make_kernel`` (lru_cache-keyed, so each unique
@@ -112,12 +120,15 @@ def _precision_spec(field_key, D, precision, vecp_P=None):
     length-``vecp_P`` vecP param kernel; ``None`` keeps the 3-arg call and byte-identical
     built-in kernels."""
     _require_warp()
+    # Pass ``tableau`` only when it is not the default so the Tsit5 (and built-in) calls keep
+    # their 3-/4-argument lru_cache keys and byte-identical kernels.
+    extra = {} if tableau == "tsit5" else {"tableau": tableau}
     if vecp_P is None:
         kernel, vecD, wp_scalar, np_dtype = _warp_kernel._make_kernel(
-            field_key, int(D), precision)
+            field_key, int(D), precision, **extra)
     else:
         kernel, vecD, wp_scalar, np_dtype = _warp_kernel._make_kernel(
-            field_key, int(D), precision, int(vecp_P))
+            field_key, int(D), precision, int(vecp_P), **extra)
     return np_dtype, wp_scalar, vecD, kernel
 
 
@@ -214,7 +225,8 @@ def _record_handoff(dt_rec, n_acc, *, device, transport):
 
 def _launch(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
             device="cpu", precision="float64", record_mode="host",
-            record_transport="dlpack", field_key="lorenz", dim=3):
+            record_transport="dlpack", field_key="lorenz", dim=3, tableau="tsit5",
+            saveat=None, saveat_mode="host"):
     """Drive one fused-kernel launch over an ensemble (``wp.launch`` path).
 
     GENERAL-FIELD: ``field_key`` selects the registered field
@@ -241,7 +253,10 @@ def _launch(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
         dim: state dimension D (default 3; must match the field's registered dim).
 
     Returns:
-        (y_final[n, dim], n_acc[n], n_rej[n], status[n], dts)
+        (y_final[n, dim], n_acc[n], n_rej[n], status[n], dts) — or, when ``saveat`` is
+        given, a 6-tuple with a trailing ``ys`` dense-output array of shape (n, k, dim):
+        host NumPy when ``saveat_mode="host"``, a JAX array on ys's device (dlpack,
+        no host copy) when ``saveat_mode="device"``; status!=0 rows of ys are NaN'd.
         where y_final (and dts) carry the run precision's dtype; status!=0 rows
         of y_final are NaN'd here in the driver (kernel writes the last reached
         state). ``dts`` when ``record``:
@@ -259,6 +274,9 @@ def _launch(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
     if record_transport not in ("dlpack", "pinned"):
         raise ValueError(
             f"record_transport must be 'dlpack' or 'pinned', got {record_transport!r}")
+    if saveat_mode not in ("host", "device"):
+        raise ValueError(
+            f"saveat_mode must be 'host' or 'device', got {saveat_mode!r}")
     if field_key in _warp_kernel._VECP_FIELDS:
         # Generated field(t, y, p: vecP): the per-trajectory param is a length-P vector,
         # not a scalar. Read the vecP length off the caller's (n, P) params (the registry
@@ -273,7 +291,7 @@ def _launch(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
                 f"got shape {params_2d.shape}")
         P = int(params_2d.shape[1])
         np_dtype, wp_scalar, wp_vec, kernel = _precision_spec(
-            field_key, dim, precision, vecp_P=P)
+            field_key, dim, precision, vecp_P=P, tableau=tableau)
         y0_np = np.ascontiguousarray(np.asarray(y0_np, dtype=np_dtype))
         if y0_np.ndim != 2 or y0_np.shape[1] != int(dim):
             raise ValueError(f"y0 must have shape (n, {dim}); got {y0_np.shape}")
@@ -285,7 +303,8 @@ def _launch(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
         y0_wp = wp.array(y0_np, dtype=wp_vec, device=device)
         rho_wp = wp.array(params_2d.astype(np_dtype), dtype=vecP, device=device)
     else:
-        np_dtype, wp_scalar, wp_vec, kernel = _precision_spec(field_key, dim, precision)
+        np_dtype, wp_scalar, wp_vec, kernel = _precision_spec(
+            field_key, dim, precision, tableau=tableau)
         y0_np, rho_np, n = _validate_batch(y0_np, rho_np, np_dtype, dim=int(dim))
         y0_wp = wp.array(y0_np, dtype=wp_vec, device=device)
         rho_wp = wp.array(rho_np, dtype=wp_scalar, device=device)
@@ -301,12 +320,24 @@ def _launch(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
     # identity step) relies on the rest of the buffer being 0.0 — see
     # _record_handoff's padding-correctness note before "optimizing" this.
     dt_rec = wp.zeros(rec_shape, dtype=wp_scalar, device=device)
+    # Dense output: [k, n] vecD buffer (step index first so a warp's writes coalesce, like
+    # dt_rec); dummies of [1] and [1, 1] with n_save=0 when saveat is not requested.
+    if saveat is not None:
+        ts_np = np.ascontiguousarray(np.asarray(saveat, dtype=np_dtype))
+        n_save = int(ts_np.shape[0])
+        ts_wp = wp.array(ts_np, dtype=wp_scalar, device=device)
+        ys = wp.zeros((n_save, n), dtype=wp_vec, device=device)
+    else:
+        n_save = 0
+        ts_wp = wp.zeros(1, dtype=wp_scalar, device=device)
+        ys = wp.zeros((1, 1), dtype=wp_vec, device=device)
 
     wp.launch(
         kernel,
         dim=n,
         inputs=[y0_wp, rho_wp, conf, int(max_steps), int(1 if record else 0),
-                y_out, n_acc, n_rej, status, dt_rec],
+                n_save, ts_wp,
+                y_out, n_acc, n_rej, status, dt_rec, ys],
         device=device,
     )
     wp.synchronize_device(device)
@@ -324,7 +355,20 @@ def _launch(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
     else:
         dts = _record_handoff(dt_rec, acc, device=device,
                               transport=record_transport)
-    return y_final, acc, rej, st, dts
+    if saveat is None:
+        return y_final, acc, rej, st, dts
+    # Dense output: (k, n) vecD -> (n, k, dim), NaN'ing status!=0 rows (same driver policy
+    # as y_final above). Host mode copies through the host; device mode hands the [k, n]
+    # buffer to JAX zero-copy via dlpack (a k*n*dim*8-byte host copy would dominate large-n
+    # timings), then applies the NaN mask with jnp.where.
+    if saveat_mode == "host":
+        ys_out = ys.numpy().reshape(n_save, n, int(dim)).transpose(1, 0, 2).copy()
+        ys_out[st != 0] = np.nan
+    else:
+        import jax.numpy as jnp
+        ys_dev = jnp.transpose(jnp.from_dlpack(ys), (1, 0, 2))  # (k, n, dim) -> (n, k, dim)
+        ys_out = jnp.where(jnp.asarray(st != 0)[:, None, None], jnp.nan, ys_dev)
+    return y_final, acc, rej, st, dts, ys_out
 
 
 # ---------------------------------------------------------------------------------
@@ -361,7 +405,10 @@ def _ffi_kernel(precision):
     except ImportError:  # pragma: no cover - older warp builds
         from warp.jax_experimental import jax_kernel  # deprecated shim, removed in 1.16
     kernel = _precision_spec("lorenz", 3, precision)[3]
-    return jax_kernel(kernel, num_outputs=5, enable_backward=False)
+    # num_outputs=6: the kernel now ends with the dense-output ys array (L2). The FFI path
+    # itself never requests dense output (saveat routes to _launch), so ys is a dummy (1,1)
+    # and n_save/ts are passed as 0 and a dummy [1] by _ffi_runner.
+    return jax_kernel(kernel, num_outputs=6, enable_backward=False)
 
 
 @functools.lru_cache(maxsize=None)
@@ -384,10 +431,15 @@ def _ffi_runner(n, max_steps, record, precision):
         "n_rej": (int(n),),
         "status": (int(n),),
         "dt_rec": (rec_rows, rec_cols),
+        "ys": (1, 1),           # dense output unused on the FFI path (dummy)
     }
 
+    import jax.numpy as jnp
+
     def run(y0, rho, conf):
+        # n_save=0 and a dummy [1] ts: the FFI path never requests dense output.
         return wrapped(y0, rho, conf, int(max_steps), int(1 if record else 0),
+                       0, jnp.zeros(1, dtype=y0.dtype),
                        launch_dims=int(n), output_dims=out_dims)
 
     return jax.jit(run)
@@ -442,7 +494,8 @@ def _launch_ffi(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
     run = _ffi_runner(int(n), int(max_steps), int(1 if record else 0), precision)
     outs = jax.block_until_ready(
         run(jnp.asarray(y0_np), jnp.asarray(rho_np), jnp.asarray(conf_np)))
-    y_out, n_acc, n_rej, status, dt_rec = (np.asarray(o) for o in outs)
+    # 6th output ys is a dummy (1,1) on the FFI path (dense output routes to _launch).
+    y_out, n_acc, n_rej, status, dt_rec, _ys = (np.asarray(o) for o in outs)
 
     y_final = np.array(y_out, dtype=np_dtype).reshape(n, 3)
     acc = n_acc.astype(np.int64)
@@ -597,6 +650,8 @@ def solve(
     rtol: float,
     atol: float,
     device: str,
+    tableau: str = "tsit5",
+    saveat=None,
 ) -> SolveResult:
     """Solve an ensemble with the fused adaptive Warp Tsit5 kernel.
 
@@ -636,17 +691,37 @@ def solve(
 
     dt0 = (problem.t1 - problem.t0) / 100.0
     max_steps = 4096
+    # Dense output (L2): validate the save grid and route every branch to _launch (the FFI
+    # path has no dense output, so a dim-3 saveat request goes to wp.launch instead).
+    ts = None
+    if saveat is not None:
+        from gradsolve.solvers.dense import validate_saveat
+        ts = validate_saveat(saveat, problem.t0, problem.t1)
     common = dict(
         t0=problem.t0, t1=problem.t1, rtol=rtol, atol=atol, dt0=dt0,
         max_steps=max_steps, record=0, precision=precision,
     )
+    ceiling = _GPU_VEC_DIM_CEILING_BY_TABLEAU.get(tableau, _GPU_VEC_DIM_CEILING)
 
+    def _run_launch(launch_device):
+        # Route through _launch, forwarding the dense grid. Returns (y_final, n_acc, n_rej,
+        # ys), where ys is the (n, k, dim) host dense output when saveat was given, else None.
+        out = _launch(y0_np, rho_np, device=launch_device, field_key=field_key, dim=dim,
+                      tableau=tableau, saveat=ts, **common)
+        if ts is None:
+            yf, na, nr, _st, _dt = out
+            return yf, na, nr, None
+        yf, na, nr, _st, _dt, ys_ = out
+        return yf, na, nr, ys_
+
+    ys = None
     if device in ("cuda", "gpu"):
-        if dim == 3:
-            # vec3/Lorenz: the jax_kernel FFI path (JAX-composable).
+        if dim == 3 and tableau == "tsit5" and ts is None:
+            # vec3/Lorenz: the jax_kernel FFI path (JAX-composable). Only the Tsit5 FFI
+            # kernel is registered; a dim-3 Vern7 run falls through to the wp.launch path.
             y_final, n_acc, n_rej, _status, _dts = _launch_ffi(
                 y0_np, rho_np, dim=dim, **common)
-        elif dim > _GPU_VEC_DIM_CEILING:
+        elif dim > ceiling:
             # The general-D fused kernel uses a fixed-length REGISTER vector type
             # ``wp.types.vector(length=dim)``; the adaptive solve holds ~12 of them live
             # (k1..k7, y, y5, e, ...). Beyond this limit the per-thread footprint blows
@@ -656,7 +731,8 @@ def solve(
             # record a register-limit failure (the fused kernel is a low-NVAR engine;
             # high NVAR belongs to the JAX scan/replay engines). The limit is conservative.
             raise RuntimeError(
-                f"warp fused GPU register-vector limit: dim={dim} > {_GPU_VEC_DIM_CEILING}. "
+                f"warp fused GPU register-vector limit: dim={dim} > {ceiling} "
+                f"(tableau={tableau!r}). "
                 "The fused adaptive kernel is a low-NVAR GPU engine (register vectors); "
                 "use engine='auto' or a JAX scan/replay engine (e.g. engine='tsit5_replay' "
                 "or engine='fixed_step_tsit5') for high NVAR. (Forward sweep would abort the "
@@ -665,16 +741,16 @@ def solve(
         else:
             # general-D fused forward on GPU via wp.launch (the general-D FFI bridge
             # is not implemented; a plain forward solve needs no JAX-composability).
-            y_final, n_acc, n_rej, _status, _dts = _launch(
-                y0_np, rho_np, device="cuda", field_key=field_key, dim=dim, **common)
+            y_final, n_acc, n_rej, ys = _run_launch("cuda")
     else:
-        y_final, n_acc, n_rej, _status, _dts = _launch(
-            y0_np, rho_np, device=device, field_key=field_key, dim=dim, **common)
+        y_final, n_acc, n_rej, ys = _run_launch(device)
     # Overflow rows (status != 0) are already NaN'd by _launch — do not mask further;
     # the caller handles nonfinite results downstream.
     return SolveResult(
         y_final=y_final,
         accepted_steps=n_acc,
         rejected_steps=n_rej,
-        solver="warp_tsit5_adaptive",
+        solver=f"warp_{tableau}_adaptive",
+        y_saved=ys,
+        ts_saved=ts,
     )

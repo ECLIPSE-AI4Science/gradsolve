@@ -1,9 +1,9 @@
 """Vern7 record-and-replay (gradsolve/solvers/vern7_replay.py).
 
 record_vern7 (accepted-mesh recorder, via record_adaptive(VERN7_METHOD)); replay_vern7_jax
-(fixed-mesh lax.scan replay of vern7_advance); the frozen-mesh closure. Gates: recorder
+(fixed-mesh lax.scan replay of vern7_advance); the frozen-mesh closure. Checks: recorder
 shapes/padding, mesh-parity vs a tight scipy DOP853 reference, dt==0 padding identity in
-value/JVP/VJP, and the frozen-mesh FD gradient gate. Imports only gradsolve
+value/JVP/VJP, and the frozen-mesh FD gradient check. Imports only gradsolve
 (+ numpy/jax/scipy/pytest); tiny inline duck-typed Problem.
 """
 from __future__ import annotations
@@ -66,7 +66,7 @@ def test_record_vern7_raises_on_max_steps_exhaustion():
 
 def test_vern7_recorded_final_state_matches_dop853():
     """The recorded Vern7 final state matches a tight-tolerance DOP853 solve (an independent
-    order-8 integrator) — the recorder-vs-reference parity gate."""
+    order-8 integrator) — the recorder-vs-reference parity check."""
     A = np.array([[-1.0, 2.0], [-3.0, -1.0]])
 
     def f(t, y, p):
@@ -102,7 +102,7 @@ def test_replay_vern7_zero_padding_value_jvp_vjp_identity():
     np.testing.assert_array_equal(np.asarray(g0), np.asarray(g1))
 
 
-# --- frozen-mesh FD gradient gate ---------------------------------------------
+# --- frozen-mesh FD gradient check --------------------------------------------
 
 def test_vern7_grad_matches_frozen_mesh_finite_difference():
     """jax.grad of a scalar functional of the frozen replay closure equals central finite
@@ -131,7 +131,7 @@ def test_vern7_grad_matches_frozen_mesh_finite_difference():
 @pytest.mark.slow
 def test_vern7_adaptive_rerecord_stability_separate_from_frozen_gate():
     """Separate stability experiment: re-recording the mesh at nearby params keeps the
-    final state close — the validity envelope of the frozen-mesh adjoint. Not the gradient gate."""
+    final state close — the validity envelope of the frozen-mesh adjoint. Not the gradient check."""
     problem = _Decay()
     y0 = np.array([[1.0]])
     yf_a, _, _ = record_vern7(problem.f_jax, y0, np.array([[1.30]]), 0.0, 1.0, rtol=1e-8, atol=1e-11)

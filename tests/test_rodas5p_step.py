@@ -1,7 +1,7 @@
 """Rodas5P single-step core (gradsolve/solvers/rodas5p_step.py).
 
 Implemented from Steinebach (2023): the Rodas5P Rosenbrock-Wanner order-5(4) pair, transcribed
-in the stored a/C form and converted to alpha/Gamma. Gates:
+in the stored a/C form and converted to alpha/Gamma. Checks:
   1. shapes + stage count == 8; node checksum sum_j alpha_ij == c_i; Gamma-rowsum == d_i (these
      pin the alpha/gamma split, so the alpha+delta/gamma-delta gauge cannot pass).
   2. exact ROW stability-function series (roundoff-free transcription tripwire): propagated R(z)
@@ -93,7 +93,7 @@ def test_rodas5p_propagated_series_matches_through_order_five():
     function actually matches through z**6 (R[6] residual ~1e-18) — the method's order-5 limit is
     a nonlinear order condition, not visible here. So this is a transcription tripwire (a wrong
     alpha/gamma constant breaks the through-k=5 match), and the observed nonlinear order test
-    below is the real order-5 gate. Do not assert a k=6 break (there is none)."""
+    below is the real order-5 check. Do not assert a k=6 break (there is none)."""
     R = _stability_series(RODAS5P_M, order=6)
     for k in range(6):
         assert abs(R[k] - 1.0 / math.factorial(k)) < 1e-11, f"R breaks at z^{k}: {R[k]:.3e}"

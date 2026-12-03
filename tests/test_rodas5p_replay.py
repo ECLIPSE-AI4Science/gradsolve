@@ -130,7 +130,7 @@ def _fd_grad(loss, x0, eps=1e-5):
 
 
 def test_rodas5p_grad_matches_fd_params_y0_joint_nonlinear():
-    """Frozen-mesh FD gradient gate on a nonlinear stiff field whose Jacobian depends on y and p
+    """Frozen-mesh FD gradient check on a nonlinear stiff field whose Jacobian depends on y and p
     (exercises reverse-through-jacfwd incl. the dJ/dy path) — wrt params, y0, and joint."""
     problem = _NLStiff()
     y0 = np.array([[0.4, 0.6]])

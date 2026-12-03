@@ -24,13 +24,19 @@ Scope:
     ``linstiff_<key>`` constant-matrix linear-stiff fields registered via
     ``register_linstiff`` (jac returns A). ``supports()`` accepts ``robertson``,
     ``hires``, and any registered ``linstiff_*`` problem (low-NVAR stiff only).
+    Fields registered through ``register_field(..., n_params=P)`` (the generated JAX
+    fields) carry their own length-``P`` ``vecP`` param and take an exactly ``(n, P)``
+    batch — ``P`` may exceed ``dim``; the built-in fields above keep the padded ``vecD``.
 
-  Parity contract (see ``_warp_rosenbrock.py`` docstring): accept/reject
-    sequence + counts are bit-identical to the numpy reference for every registered field
-    (the strict claim); accepted-dt agrees to ~1e-10 and y_final to ~1e-8
+  Parity contract (see ``_warp_rosenbrock.py`` docstring): the accept/reject sequence and
+    counts are bit-identical to the device JAX recorder (``record_adaptive_jax`` with
+    ``ROSENBROCK23_METHOD``), including its non-finite rule (a non-finite error estimate is a
+    rejection with the minimum step factor and no controller update), for every registered
+    field (the strict claim); accepted-dt agrees to ~1e-10 and y_final to ~1e-8
     — the W-solves go through an LU factorization (numpy ``solve`` vs in-kernel Gaussian
     elimination + ``-ffp-contract=fast`` FMA), so value parity is LU/FMA-floored at ~1e-8
-    (looser than the matrix-free Tsit5 1e-10). Not a logic bug.
+    (looser than the matrix-free Tsit5 1e-10). Not a logic bug. Per-trajectory exit status
+    (0 reached t1, 1 exhausted max_steps, 2 step underflow) rides back on ``SolveResult``.
 
 Register-limit guard: the fused kernel holds a DxD ``matDD`` (W and J) plus several
 ``vecD`` live per thread — the per-thread register/local-memory footprint is O(D^2),
@@ -94,12 +100,14 @@ def register_linstiff(key, A):
     _warp_rosenbrock.register_linstiff(key, A)
 
 
-def register_field(key, builder, dim):
+def register_field(key, builder, dim, *, n_params=None):
     """Register a ``builder(wp_scalar) -> (field, jac, vecD, matDD)`` under ``key``.
 
-    Thin pass-through to ``_warp_rosenbrock.register_field`` (idempotent)."""
+    Thin pass-through to ``_warp_rosenbrock.register_field`` (idempotent). ``n_params``
+    (generated fields only) records the field's own ``vecP`` param width so the launchers
+    require an exactly ``(n, n_params)`` batch instead of padding to ``dim``."""
     _require_warp()
-    _warp_rosenbrock.register_field(key, builder, dim)
+    _warp_rosenbrock.register_field(key, builder, dim, n_params=n_params)
 
 
 def _require_warp():
@@ -138,13 +146,17 @@ def _precision_spec(field_key, D, precision):
     return np_dtype, wp_scalar, vecD, matDD, kernel
 
 
-def _validate_batch(y0_np, params_np, np_dtype, dim):
-    """Coerce + shape-check the ensemble inputs -> (y0[n,dim], params[n,dim], n).
+def _validate_batch(y0_np, params_np, np_dtype, dim, n_params=None):
+    """Coerce + shape-check the ensemble inputs -> (y0[n,dim], params[n,W], n).
 
-    The stiff field consumes a per-trajectory PARAM VECTOR of length ``dim`` (k1,k2,k3
-    for Robertson; ignored for linstiff). Param batches narrower than ``dim`` are
-    right-padded with zeros (constant fields ignore the param anyway); wider batches are
-    truncated to the first ``dim`` columns (the field only reads what it needs)."""
+    Built-in fields (``n_params is None``): the field consumes a per-trajectory param
+    vector of length ``dim`` (k1,k2,k3 for Robertson; ignored for linstiff), so a param
+    batch narrower than ``dim`` is right-padded with zeros and a wider batch is truncated
+    to the first ``dim`` columns.
+
+    Generated fields (``n_params`` given): the field carries its own length-``n_params``
+    ``vecP``, so the batch must be exactly ``(n, max(n_params, 1))`` — no padding or
+    truncation (truncating would silently drop parameters the field reads)."""
     y0_np = np.ascontiguousarray(np.asarray(y0_np, dtype=np_dtype))
     if y0_np.ndim != 2 or y0_np.shape[1] != dim:
         raise ValueError(f"y0 must have shape (n, {dim}); got {y0_np.shape}")
@@ -154,40 +166,61 @@ def _validate_batch(y0_np, params_np, np_dtype, dim):
         params_np = params_np.reshape(n, 1)
     if params_np.shape[0] != n:
         raise ValueError(f"y0 has {n} trajectories but params has {params_np.shape[0]}")
-    pcols = params_np.shape[1]
-    if pcols < dim:  # right-pad (constant fields ignore the param)
-        pad = np.zeros((n, dim - pcols), dtype=np_dtype)
-        params_np = np.concatenate([params_np, pad], axis=1)
-    elif pcols > dim:  # the field reads only the first dim entries
-        params_np = params_np[:, :dim]
+    if n_params is None:
+        pcols = params_np.shape[1]
+        if pcols < dim:  # right-pad (constant fields ignore the param)
+            pad = np.zeros((n, dim - pcols), dtype=np_dtype)
+            params_np = np.concatenate([params_np, pad], axis=1)
+        elif pcols > dim:  # the field reads only the first dim entries
+            params_np = params_np[:, :dim]
+    else:
+        P = max(int(n_params), 1)
+        if params_np.shape[1] != P:
+            raise ValueError(
+                f"field expects (n, {P}) params; got {params_np.shape}")
     return y0_np, np.ascontiguousarray(params_np), n
 
 
-def _launch(y0_np, params_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
+def _launch(y0_np, params_np, *, t0, t1, rtol, atol, dt0=None, max_steps, record,
             device="cpu", precision="float64", field_key="robertson", dim=3):
     """Drive one fused Rosenbrock23 launch over an ensemble (``wp.launch`` path).
 
     Args:
         y0_np:      (n, dim) initial states, coerced to the run precision (strict).
-        params_np:  (n,) or (n, P) per-trajectory params; mapped to a (n, dim) param
-            vector per trajectory (the field reads the leading entries it needs).
+        params_np:  per-trajectory params. Built-in fields: (n,) or (n, P) mapped to a
+            (n, dim) vector (padded/truncated). Generated fields: exactly (n, n_params)
+            (a mismatched width raises; nothing is padded or truncated).
+        dt0:        initial step. ``None`` -> the kernel estimates a per-trajectory
+            Hairer starting step (0.0 is written into conf as the sentinel). A given
+            value must be finite and > 0.
         record:     1 -> record each trajectory's accepted-dt sequence; 0 -> skip.
         precision:  "float64" (default) or "float32".
         field_key:  registered stiff field token (default "robertson").
         dim:        state dimension D (must match the field's registered dim).
 
     Returns:
-        ``(y_final[n, dim], n_acc[n], n_rej[n], status[n], dts)`` where ``dts`` is the
-        full ``[max_steps, n]`` numpy record (zero-padded past n_acc[j] in column j) when
-        ``record`` else None. status!=0 rows of y_final are NaN'd HERE in the driver
+        ``(y_final[n, dim], n_acc[n], n_rej[n], status[n], dts)`` where ``status`` is per
+        trajectory (0 reached t1, 1 exhausted max_steps, 2 step underflow) and ``dts`` is
+        the full ``[max_steps, n]`` numpy record (zero-padded past n_acc[j] in column j)
+        when ``record`` else None. status!=0 rows of y_final are NaN'd HERE in the driver
         (the kernel writes the last reached state), mirroring ``warp_ode._launch``.
     """
     _require_warp()
+    if dt0 is None:
+        dt0 = 0.0  # sentinel: the kernel estimates a per-trajectory Hairer starting step
+    else:
+        dt0 = float(dt0)
+        if not np.isfinite(dt0) or dt0 <= 0.0:
+            raise ValueError(f"dt0 must be finite and > 0 (or None to estimate), got {dt0!r}")
     np_dtype, wp_scalar, vecD, matDD, kernel = _precision_spec(field_key, dim, precision)
-    y0_np, params_np, n = _validate_batch(y0_np, params_np, np_dtype, int(dim))
+    P = _warp_rosenbrock.field_nparams(field_key)
+    y0_np, params_np, n = _validate_batch(y0_np, params_np, np_dtype, int(dim), n_params=P)
 
     y0_wp = wp.array(y0_np, dtype=vecD, device=device)
-    params_wp = wp.array(params_np, dtype=vecD, device=device)
+    params_wp = wp.array(
+        params_np,
+        dtype=_warp_rosenbrock.param_type(field_key, vecD, wp_scalar),
+        device=device)
     conf = wp.array(np.array([t0, t1, rtol, atol, dt0], dtype=np_dtype),
                     dtype=wp_scalar, device=device)
     y_out = wp.zeros(n, dtype=vecD, device=device)
@@ -264,6 +297,8 @@ def _params_of(problem: Problem, params) -> np.ndarray:
       accepts-and-ignores). Same handling as ``linstiff_*``.
     * ``linstiff_*``: the field ignores its param; pass ``params`` through (``_launch``
       pads/truncates to dim). A 1-col placeholder batch is fine.
+    * a generated field registered with ``n_params=P``: the ``(n, P)`` batch passes
+      through unchanged (``_launch`` requires an exact width, no padding/truncation).
     """
     if not supports(problem):
         raise ValueError(
@@ -281,6 +316,8 @@ def solve(
     rtol: float,
     atol: float,
     device: str,
+    dt0: float = None,
+    max_steps: int = 50000,
 ) -> SolveResult:
     """Solve a LOW-NVAR STIFF ensemble with the fused adaptive Rosenbrock23 kernel.
 
@@ -297,9 +334,17 @@ def solve(
     otherwise drives ``wp.launch(device="cuda")``. There is no jax_kernel FFI bridge
     for the stiff kernel.
 
+    ``dt0``: initial step; ``None`` (default) lets the kernel estimate a per-trajectory
+    Hairer starting step, a given value is used verbatim. ``max_steps`` caps the adaptive
+    loop. The returned ``SolveResult.status`` is per trajectory (0 reached t1, 1 exhausted
+    max_steps, 2 step underflow); rows with status != 0 are NaN in ``y_final`` as before, so
+    a caller that never reads ``status`` sees exactly the previous behaviour. ``solve`` does
+    not raise on a failed trajectory (the caller inspects ``status``); the record path
+    (``warp_replay.record_rosenbrock``) still raises.
+
     Raises:
         RuntimeError: device cuda/gpu with dim > _GPU_MAT_DIM_CEILING ("register"-flagged).
-        ValueError: if the problem is not supported.
+        ValueError: if the problem is not supported, or dt0 is given and not finite > 0.
     """
     routed = _field_for(problem)
     if routed is None:
@@ -313,8 +358,9 @@ def solve(
     precision = "float32" if y0_np.dtype == np.float32 else "float64"
     params_np = _params_of(problem, params)
 
-    dt0 = (problem.t1 - problem.t0) / 100.0
-    max_steps = 50000  # stiff solves take many steps (Robertson ~3700 accepted at 1e-6)
+    # dt0=None (the default) -> the kernel estimates a per-trajectory Hairer starting step;
+    # a given dt0 is used verbatim. max_steps defaults high (stiff solves take many steps:
+    # Robertson ~3700 accepted at rtol=1e-6).
     common = dict(
         t0=problem.t0, t1=problem.t1, rtol=rtol, atol=atol, dt0=dt0,
         max_steps=max_steps, record=0, precision=precision,
@@ -338,14 +384,15 @@ def solve(
                 "engine='rodas5p_replay' for gradients) or the fixed-step scan "
                 "engine='fixed_step_imex'. (Forward sweep would abort the CUDA process.)"
             )
-        y_final, n_acc, n_rej, _status, _dts = _launch(
+        y_final, n_acc, n_rej, status, _dts = _launch(
             y0_np, params_np, device="cuda", **common)
     else:
-        y_final, n_acc, n_rej, _status, _dts = _launch(
+        y_final, n_acc, n_rej, status, _dts = _launch(
             y0_np, params_np, device=device, **common)
     return SolveResult(
         y_final=y_final,
         accepted_steps=n_acc,
         rejected_steps=n_rej,
         solver="warp_rosenbrock23_adaptive",
+        status=status,
     )

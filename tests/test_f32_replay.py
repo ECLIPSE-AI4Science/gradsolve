@@ -190,10 +190,10 @@ def test_unknown_precision_raises():
 
 
 # ---------------------------------------------------------------------------
-# Gate (ii) — memory: the record buffer is half, PER STEP
+# Check (ii) — memory: the record buffer is half, PER STEP
 # ---------------------------------------------------------------------------
 #
-# This gate is stated as "record buffer bytes exactly 0.5x the f64 buffer (dtype
+# This check is stated as "record buffer bytes exactly 0.5x the f64 buffer (dtype
 # arithmetic, asserted)". Measured, the TOTAL is not exactly 0.5x and cannot be: the f32
 # controller's roundoff changes which steps it accepts, so it records a slightly different
 # mesh (Lorenz cell: 6/64 trajectories differ, S = 53 vs 52, total ratio 0.5096). The
@@ -248,7 +248,7 @@ def test_record_buffer_halves_per_step_stiff():
 
 @requires_warp_nonstiff
 def test_f32_records_a_slightly_different_mesh_than_f64():
-    """Pin the reason the memory gate is per-step and the correctness oracle replays the f32
+    """Pin the reason the memory check is per-step and the correctness oracle replays the f32
     mesh: f32 is a different controller, not just different arithmetic on the same steps.
 
     If this ever starts failing because the meshes agree exactly, the per-step framing above
@@ -264,14 +264,14 @@ def test_f32_records_a_slightly_different_mesh_than_f64():
 
     assert np.any(np.asarray(n64) != np.asarray(n32)), (
         "f32 and f64 accepted identical step counts on every trajectory — unexpected; "
-        "re-examine the memory gate's per-step framing")
+        "re-examine the memory check's per-step framing")
     assert np.max(np.abs(np.asarray(n64, np.int64) - np.asarray(n32, np.int64))) <= 2, (
         "f32 step counts diverge from f64 by more than a couple of steps — that is a "
         "controller problem, not roundoff")
 
 
 # ---------------------------------------------------------------------------
-# Gate (i) — correctness against the f64 replay of the SAME f32 mesh
+# Check (i) — correctness against the f64 replay of the SAME f32 mesh
 # ---------------------------------------------------------------------------
 
 

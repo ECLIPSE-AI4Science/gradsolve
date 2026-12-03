@@ -12,7 +12,7 @@ Covers the saveat dense-output contract on the JAX lanes:
   * Streaming: carry O(n*k*dim), mesh O(n*S), and no O(n*S*dim) state history is ever
     materialized (asserted by an allocation test).
 
-Value gates are two-tier, and the tiers test different things:
+The value checks are two-tier, and the tiers test different things:
 
   (i) Saving correctness — with ``saveat`` placed on exact mesh points, the saved states
       must equal a same-discretization trajectory oracle (the identical lane re-run,
@@ -28,7 +28,7 @@ Value gates are two-tier, and the tiers test different things:
       legitimately misses 1e-6 — gating it at 1e-6 would be testing a fiction.
 
 Tier (ii) is what rejected an earlier design: cubic Hermite interpolation between the
-bracketing (y, f) pairs missed the 1e-6 replay gate, because the adaptive controller
+bracketing (y, f) pairs missed the 1e-6 replay tolerance, because the adaptive controller
 takes big steps where the problem is easy. States are now produced by re-stepping from the
 bracketing step to the exact requested time with the lane's own step function, which makes
 dense accuracy equal endpoint accuracy.
@@ -206,7 +206,7 @@ def test_interpolation_accuracy_fixed_step_tsit5_vs_analytic():
 def test_interpolation_accuracy_replay_vs_analytic():
     """Tier (ii) on the adaptive record-and-replay mesh (coarse steps — this is where the
     dense-output code actually has to work: at rtol=1e-6 this lane accepts ~5 steps of width
-    up to 0.53, which is what made the original cubic-Hermite design miss this gate)."""
+    up to 0.53, which is what made the original cubic-Hermite design miss this tolerance)."""
     problem = LinearDecay(stiff=False)
     y0, params = _decay_batch()
     saveat = np.array([0.017, 0.3183, 0.5, 0.77, 0.999])
@@ -407,12 +407,13 @@ def test_auto_saveat_routes_stiff_registered_to_rosenbrock_replay():
     assert closure.route.actual == "warp_rosenbrock"
 
 
-@pytest.mark.parametrize("engine", ["diffrax", "cuda_tsit5", "warp_ode", "warp_rosenbrock",
+@pytest.mark.parametrize("engine", ["diffrax", "cuda_tsit5", "warp_rosenbrock",
                                     "fused_rosenbrock_backward"])
 def test_solve_saveat_with_final_state_only_engine_raises(engine):
-    """The fused kernels, the cuda lane and diffrax are final-state-only under this API
+    """The fused STIFF kernel, the cuda lane and diffrax are final-state-only under this API
     (diffrax's own SaveAt is deliberately not wired). Explicitly naming one with saveat set
-    must raise rather than silently ignore saveat or silently reroute."""
+    must raise rather than silently ignore saveat or silently reroute. (The fused EXPLICIT
+    kernels 'warp_ode'/'warp_vern7' now carry dense output — see test_fused_saveat.py.)"""
     problem = LinearDecay(stiff=False)
     y0, params = _decay_batch(n=2)
 

@@ -80,6 +80,15 @@ def make_runner(field_key: str, D: int, precision: str, platform: str):
     return run
 
 
+def _inputs(x, platform):
+    """Device array for an FFI input. A CPU target is registered for the CPU platform only, so
+    its inputs go to the CPU device explicitly: ``jnp.asarray`` would use the default device,
+    which is the GPU when one is visible. The CUDA path is unchanged."""
+    if platform == "cpu":
+        return jax.device_put(np.asarray(x), jax.devices("cpu")[0])
+    return jnp.asarray(x)
+
+
 def solve_ffi(problem, y0, params, *, rtol, atol, device, max_steps=100_000):
     """Forward solve via the FFI target. ``y0[n,D]`` -> ``(yf[n,D], nsteps[n])``. t0=0 (the
     v1 fields all start at 0); integrates to ``problem.t1``."""
@@ -97,9 +106,9 @@ def solve_ffi(problem, y0, params, *, rtol, atol, device, max_steps=100_000):
     # _param_of is the GENERAL per-trajectory scalar dispatcher (rho for lorenz, mu for vdp,
     # ignored for linear); _rho_of is Lorenz-only.
     rho = np.asarray(_param_of(problem, params), dtype=np_dt)        # per-traj scalar [n]
-    y0_soa = jnp.asarray(np.ascontiguousarray(y0.astype(np_dt).T))   # [n,D] -> [D,n]
+    y0_soa = _inputs(np.ascontiguousarray(y0.astype(np_dt).T), platform)   # [n,D] -> [D,n]
     run = make_runner(field_key, int(D), precision, platform)
-    yf_soa, nsteps = run(y0_soa, jnp.asarray(rho), float(problem.t1), float(rtol),
+    yf_soa, nsteps = run(y0_soa, _inputs(rho, platform), float(problem.t1), float(rtol),
                          float(atol), int(max_steps))
     yf = np.ascontiguousarray(np.asarray(yf_soa).T)                  # [D,n] -> [n,D]
     return yf, np.asarray(nsteps)
@@ -227,10 +236,10 @@ def solve_ffi_rosenbrock(problem, y0, params, *, rtol, atol, device, max_steps=5
     # Param SoA [Pw, n]. robertson: the [k1,k2,k3] columns transposed (P=3). Autonomous
     # fields (P=0): a single ignored placeholder row so the wire buffer is well-formed.
     if P > 0:
-        p_soa = jnp.asarray(np.ascontiguousarray(params_np[:, :P].astype(np_dt).T))  # [P,n]
+        p_soa = _inputs(np.ascontiguousarray(params_np[:, :P].astype(np_dt).T), platform)  # [P,n]
     else:
-        p_soa = jnp.asarray(np.zeros((1, n), dtype=np_dt))
-    y0_soa = jnp.asarray(np.ascontiguousarray(y0.astype(np_dt).T))                    # [D,n]
+        p_soa = _inputs(np.zeros((1, n), dtype=np_dt), platform)
+    y0_soa = _inputs(np.ascontiguousarray(y0.astype(np_dt).T), platform)               # [D,n]
 
     run = make_runner_rosenbrock(field_key, int(D), int(P), precision, platform, A)
     yf_soa, nsteps = run(y0_soa, p_soa, float(problem.t1), float(rtol), float(atol),
@@ -241,3 +250,160 @@ def solve_ffi_rosenbrock(problem, y0, params, *, rtol, atol, device, max_steps=5
     if bad.any():
         yf[bad] = np.nan
     return yf, nsteps
+
+
+# ---------------------------------------------------------------------------------------
+# cuda_rodas5p lane: per-thread sparse Rodas5P generated from a JAX RHS. One shared library
+# per generated source; symbols ``Rodas5PFwd`` (CPU and CUDA) and ``Rodas5PStep`` (CPU only,
+# one attempted step, for the tests).
+# ---------------------------------------------------------------------------------------
+
+def register_rodas5p(so_path: str, key: str, platform: str) -> dict:
+    """ctypes-load ``so_path`` and register its handlers once. Returns
+    ``dict(fwd=target, step=target or None, lib=ctypes.CDLL)``."""
+    plat = "cpu" if _PLATFORM.get(platform, "cpu") == "cpu" else "cuda"
+    fwd = f"rodas5p_fwd_{key}_{plat}"
+    step = f"rodas5p_step_{key}_{plat}" if plat == "cpu" else None
+    lib = ctypes.cdll.LoadLibrary(so_path)
+    if fwd not in _REGISTERED:
+        jax.ffi.register_ffi_target(fwd, jax.ffi.pycapsule(lib.Rodas5PFwd),
+                                    platform=_PLATFORM[plat], api_version=1)
+        _REGISTERED.add(fwd)
+    if step is not None and step not in _REGISTERED:
+        jax.ffi.register_ffi_target(step, jax.ffi.pycapsule(lib.Rodas5PStep),
+                                    platform=_PLATFORM[plat], api_version=1)
+        _REGISTERED.add(step)
+    steptan = None              # one-step tangent entry: CPU builds of tangent kernels only
+    if plat == "cpu" and hasattr(lib, "Rodas5PStepTan"):
+        steptan = f"rodas5p_steptan_{key}_{plat}"
+        if steptan not in _REGISTERED:
+            jax.ffi.register_ffi_target(steptan, jax.ffi.pycapsule(lib.Rodas5PStepTan),
+                                        platform=_PLATFORM[plat], api_version=1)
+            _REGISTERED.add(steptan)
+    return dict(fwd=fwd, step=step, steptan=steptan, lib=lib)
+
+
+def call_rodas5p_fwd(target: str, D: int, y0_soa, p_soa, t0, t1, dt0, rtol, atol, tab, group,
+                     max_steps: int, block: int = 128, stats: bool = False, real_dtype=jnp.float64):
+    """One ``Rodas5PFwd`` call. All arrays SoA / per-trajectory, already float64 (group int32).
+    Returns ``(yf[D,n], n_acc[n], n_rej[n], status[n])`` as jax arrays; with ``stats`` (a
+    build with safeguard_stats) also ``(counts[9,n] int32, tfirst[n])``. ``real_dtype``: the
+    kernel's real type (float32 for a precision="float32" build, whose real inputs are float32 too)."""
+    n = int(np.shape(t0)[0])
+    out = (jax.ShapeDtypeStruct((int(D), n), real_dtype),
+           jax.ShapeDtypeStruct((n,), jnp.int32), jax.ShapeDtypeStruct((n,), jnp.int32),
+           jax.ShapeDtypeStruct((n,), jnp.int32))
+    if stats:
+        out = out + (jax.ShapeDtypeStruct((9, n), jnp.int32),
+                     jax.ShapeDtypeStruct((n,), real_dtype))
+    call = jax.ffi.ffi_call(target, out, vmap_method="sequential")
+    return call(y0_soa, p_soa, t0, t1, dt0, rtol, atol, tab, group,
+                max_steps=np.int64(max_steps), block=np.int64(block))
+
+
+def call_rodas5p_step(target: str, D: int, y_soa, p_soa, t, h, rtol, atol, tab, group):
+    """One ``Rodas5PStep`` call (CPU debug entry): one attempted step per column. Returns
+    ``(y_next[D,n], err[D,n], enorm[n], ok[n])``."""
+    n = int(np.shape(t)[0])
+    out = (jax.ShapeDtypeStruct((int(D), n), jnp.float64),
+           jax.ShapeDtypeStruct((int(D), n), jnp.float64),
+           jax.ShapeDtypeStruct((n,), jnp.float64), jax.ShapeDtypeStruct((n,), jnp.int32))
+    call = jax.ffi.ffi_call(target, out, vmap_method="sequential")
+    return call(y_soa, p_soa, t, h, rtol, atol, tab, group)
+
+
+def _save_layout(layout: str, n: int, nsave: int, nsrc: int, dst):
+    """The S shape of a save layout ("soa": the kernel's ``[NSAVE * NSRC, n]``; "caller":
+    ``(n, NSAVE, NSRC)``) and the ``sdst`` argument: ``dst[n]`` int32 (kernel column i writes
+    output row / column ``dst[i]``), or an empty array for the identity."""
+    if layout not in ("soa", "caller"):
+        raise ValueError(f"layout must be 'soa' or 'caller', got {layout!r}")
+    shape = (nsave * nsrc, n) if layout == "soa" else (n, nsave, nsrc)
+    sdst = jnp.zeros((0,), jnp.int32) if dst is None else jnp.asarray(dst, jnp.int32)
+    if sdst.shape not in ((0,), (n,)):
+        raise ValueError(f"dst must have n = {n} entries, got shape {sdst.shape}")
+    return shape, sdst
+
+
+def call_rodas5p_fwd_saves(target: str, D: int, nsrc: int, y0_soa, p_soa, t0, t1, dt0, rtol,
+                           atol, tab, group, tsave, srctab, max_steps: int, block: int = 128,
+                           src_dtype=jnp.float64, stats: bool = False, dst=None,
+                           layout: str = "soa", real_dtype=jnp.float64):
+    """``Rodas5PFwd`` of a build with saves (GS_SAVES 1): as :func:`call_rodas5p_fwd` plus
+    ``tsave[G, NSAVE]`` and ``srctab[G, NSAVE * NSROW]``. Returns ``(yf[D,n], n_acc[n],
+    n_rej[n], status[n], S)`` as jax arrays: S is ``[NSAVE * NSRC, n]`` (the kernel's SoA,
+    ``layout="soa"``, the default) or ``(n, NSAVE, NSRC)`` (``layout="caller"``), written by
+    the kernel itself. ``dst[n]`` (int32): kernel column i goes to output column (SoA) or row
+    (caller) ``dst[i]``; None is the identity."""
+    n = int(np.shape(t0)[0])
+    nsave = int(np.shape(tsave)[-1])
+    sshape, sdst = _save_layout(layout, n, nsave, int(nsrc), dst)
+    out = (jax.ShapeDtypeStruct((int(D), n), real_dtype),
+           jax.ShapeDtypeStruct((n,), jnp.int32), jax.ShapeDtypeStruct((n,), jnp.int32),
+           jax.ShapeDtypeStruct((n,), jnp.int32),
+           jax.ShapeDtypeStruct(sshape, src_dtype))
+    if stats:
+        out = out + (jax.ShapeDtypeStruct((9, n), jnp.int32),
+                     jax.ShapeDtypeStruct((n,), real_dtype))
+    call = jax.ffi.ffi_call(target, out, vmap_method="sequential")
+    return call(y0_soa, p_soa, t0, t1, dt0, rtol, atol, tab, group, tsave, srctab, sdst,
+                max_steps=np.int64(max_steps), block=np.int64(block))
+
+
+def call_rodas5p_fwd_tan(target: str, D: int, nt: int, nsrc: int, inp: dict, max_steps: int,
+                         block: int = 128, *, saves: bool, src_dtype=jnp.float64,
+                         stats: bool = False, dt_mode: str = "", max_rec: int = 0, dst=None,
+                         layout: str = "soa", real_dtype=jnp.float64):
+    """``Rodas5PFwd`` of a tangent build (GS_NT = nt): the forward arguments, then
+    dy0[NT,D,n], dp[NT,Pw,n], dtab[G,Lw,NT] [, dtsave[G,NSAVE,NT], dsrctab[G,NSAVE*NSROW,NT]],
+    dt1[NT,n]; returns the forward outputs, then dyf[NT,D,n] [, dS[NT,NSAVE*NSRC,n]],
+    tstatus[NT,n]. With saves, ``layout`` and ``dst`` as in :func:`call_rodas5p_fwd_saves`:
+    "caller" gives S ``(n, NSAVE, NSRC)`` and dS ``(NT, n, NSAVE, NSRC)``. ``real_dtype``: the
+    kernel's real type (float32 for a precision="float32" forward build with a live mask)."""
+    n = int(np.shape(inp["t0"])[0])
+    sds = jax.ShapeDtypeStruct
+    out = (sds((int(D), n), real_dtype), sds((n,), jnp.int32), sds((n,), jnp.int32),
+           sds((n,), jnp.int32))
+    args = [inp[k] for k in ("y0", "p", "t0", "t1", "dt0", "rtol", "atol", "tab", "group")]
+    if saves:
+        nsave = int(np.shape(inp["tsave"])[-1])
+        sshape, sdst = _save_layout(layout, n, nsave, int(nsrc), dst)
+        out = out + (sds(sshape, src_dtype),)
+        args += [inp["tsave"], inp["srctab"], sdst]
+        if "live" in inp:                # GS_LIVE builds: the live mask after srctab
+            args += [inp["live"]]
+    if stats:
+        out = out + (sds((9, n), jnp.int32), sds((n,), real_dtype))
+    if nt:
+        out = out + (sds((int(nt), int(D), n), real_dtype),)
+        if saves:       # dS has the dtype of S (float32 with src_dtype="float32"; else the kernel's real type)
+            out = out + (sds((int(nt),) + sshape, src_dtype if src_dtype == jnp.float32 else real_dtype),)
+        out = out + (sds((int(nt), n), jnp.int32),)
+        args += [inp["dy0"], inp["dp"], inp["dtab"]]
+        if saves:
+            args += [inp["dtsave"], inp["dsrctab"]]
+        args += [inp["dt1"]]
+    if dt_mode == "record":         # rets: rt, rh, rtn [MAXREC, n] (, sstep [NSAVE, n])
+        out = out + tuple(sds((int(max_rec), n), real_dtype) for _ in range(3))
+        if saves:
+            out = out + (sds((nsave, n), jnp.int32),)
+    elif dt_mode == "trace":        # ret: the identity trace [1 + MAXTR * TRW, n] (identity test)
+        from gradsolve.cuda._rodas5p_codegen import trace_width
+        out = out + (sds((1 + int(max_rec) * trace_width(D, nt), n), real_dtype),)
+    elif dt_mode == "replay":       # args: rt, rh, rtn, nrec (, sstep)
+        args += [inp["rt"], inp["rh"], inp["rtn"], inp["nrec"]]
+        if saves:
+            args += [inp["sstep"]]
+    call = jax.ffi.ffi_call(target, out, vmap_method="sequential")
+    return call(*args, max_steps=np.int64(max_steps), block=np.int64(block))
+
+
+def call_rodas5p_steptan(target: str, D: int, nt: int, y_soa, p_soa, t, h, tab, group, dy,
+                         dp, dtab):
+    """``Rodas5PStepTan`` (CPU): ``(y_next[D,n], dy_next[NT,D,n], ok[n], tok[NT,n])``."""
+    n = int(np.shape(t)[0])
+    sds = jax.ShapeDtypeStruct
+    out = (sds((int(D), n), jnp.float64), sds((int(nt), int(D), n), jnp.float64),
+           sds((n,), jnp.int32), sds((int(nt), n), jnp.int32))
+    call = jax.ffi.ffi_call(target, out, vmap_method="sequential")
+    return call(y_soa, p_soa, t, h, tab, group, dy, dp, dtab)

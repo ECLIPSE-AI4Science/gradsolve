@@ -21,11 +21,11 @@ note):
   runs ``tape.backward()``, and returns ``(grad_y0, grad_pvec)`` — also via
   ``pure_callback``. Only the param gradient is propagated (``y0`` is a closed-over
   constant, like ``dts``/``field_key``/``dim``/``t0``).
-- ``gpvec[n, D]`` (padded layout) is mapped back to the native param shape ``[n, P]`` by
-  the inverse of ``warp_rosenbrock._params_of`` + the kernel's pad/truncate-to-D: take the
-  leading ``P`` columns (robertson native P=3 == D=3; for fields whose native P < D the
-  extra columns were zero-padded and carry no native gradient; P > D is truncated by the
-  kernel, so those native columns are unreachable and reported zero).
+- ``gpvec[n, W]`` (W is the kernel's param width) is mapped back to the native param shape
+  ``[n, P]`` by taking the leading ``min(P, W)`` columns. For a built-in field W = D
+  (robertson native P=3 == D=3; a field whose native P < D zero-pads the extra columns,
+  which carry no native gradient). For a generated field W = P, so the full native gradient
+  is returned — no column beyond dim is dropped.
 """
 from __future__ import annotations
 
@@ -103,7 +103,11 @@ def fused_rosenbrock_grad_closure(problem, y0, params, *, rtol=1e-12, atol=1e-14
         # (the inverse of _params_of + pad/truncate-to-D for these autonomous/full fields).
         gpvec = np.asarray(gpvec, dtype=np.float64)
         gp_native = np.zeros((n, P), dtype=np.float64)
-        cols = min(P, dim)
+        # Copy every column the kernel returned. For a built-in field the kernel width is
+        # dim (so this is min(P, dim), the leading columns); for a generated field it is P
+        # (min(P, P) == P), so the full native gradient is returned instead of only dim
+        # columns.
+        cols = min(P, gpvec.shape[1])
         gp_native[:, :cols] = gpvec[:, :cols]
         return gp_native
 

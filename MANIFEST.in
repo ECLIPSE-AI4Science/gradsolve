@@ -7,12 +7,13 @@ recursive-include tests *.py
 include docs/index.md docs/quickstart.md docs/guide.md docs/api.md
 
 # Tutorial examples + getting-started notebook + committed figure asset.
-include examples/0*.py examples/__init__.py examples/README.md
+include examples/[0-9]*.py examples/__init__.py examples/README.md
 include examples/notebooks/getting_started.ipynb
 recursive-include examples/assets *.png
 
 # Standard project files.
 include CITATION.cff CONTRIBUTING.md CHANGELOG.md README.md LICENSE
+include LICENSES/diffrax-Apache-2.0.txt
 
 # The figure data and notebooks live in the repository, not in the package.
 prune benchmarks

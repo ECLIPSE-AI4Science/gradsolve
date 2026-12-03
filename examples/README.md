@@ -1,11 +1,11 @@
 # gradsolve examples
 
-Ten self-contained tutorials, numbered in reading order. Each is a single file that imports
+Eleven self-contained tutorials, numbered in reading order. Each is a single file that imports
 only `gradsolve` (plus `numpy`/`jax`), defines its own right-hand side, and prints a final `OK`
-line when it succeeds. `00` to `08` run on CPU with no data files and no GPU; `09` runs the
+line when it succeeds. `00` to `08` and `10` run on CPU with no data files and no GPU; `09` runs the
 forward solve and the gradient on a GPU when JAX finds one and exits quietly otherwise. `04` and
 `08` exercise the fused Warp kernels (on Warp's CPU backend), so they need the `warp` extra
-(`pip install 'gradsolve[warp]'`); `09` needs the `cuda12` extra and an NVIDIA GPU; the others
+(`pip install 'gradsolve[warp]'`); `09` needs the `cuda12` extra and an NVIDIA GPU; `10` builds a C kernel and needs a C++ compiler on the PATH; the others
 need only a plain `pip install gradsolve`.
 
 Run any one from the environment in which gradsolve is installed (see the [install
@@ -34,6 +34,7 @@ over the whole ensemble for you.
 | `07_saveat_timeseries_fit.py` | Fitting a parameter to a time series via `saveat`, not just a final state; re-records the mesh each outer step. | ~3 s | `OK` |
 | `08_fused_kernel_from_jax.py` | `register_jax_field`: translate your own `f_jax` into the fused Warp kernel; forward `warp_ode` + reverse `warp_replay`, FD-checked. | ~3 s | `OK — fused kernel generated from a user f_jax: forward warp_ode + reverse warp_replay` |
 | `09_gpu.py` | The forward solve and the reverse-mode gradient of a 131072-trajectory Lorenz ensemble on a GPU: `cuda_tsit5` (or `warp_ode`) forward, `warp_replay` gradient, each timed; prints which engine ran. Skips without a GPU. | ~7 s on an H200 | `OK — forward solve and reverse-mode gradient ran on the GPU` |
+| `10_stiff_rodas5p.py` | `cuda_rodas5p`: a stiff ensemble (Robertson) from a JAX right-hand side, with saves from dense output and two forward-sensitivity directions, the tangents checked against central differences. | ~5 s | `OK — cuda_rodas5p: stiff ensemble solve with saves and forward sensitivities` |
 
 Runtimes are wall-clock on CPU (`09`: on an H200); the first run of a fresh process pays a one-time JIT compilation
 cost included above. A non-zero exit or a missing `OK` line signals a failure.

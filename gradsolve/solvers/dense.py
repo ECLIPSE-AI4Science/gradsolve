@@ -69,7 +69,7 @@ below is left untouched.
 
 Scoring is against the record tolerance, never against the endpoint error: an order-4
 extension on an order-5 step has an interior/endpoint ratio that grows like 1/h, so a
-constant-factor-of-endpoint gate would fail a correct method at tight tolerance.
+constant-factor-of-endpoint criterion would fail a correct method at tight tolerance.
 """
 from __future__ import annotations
 

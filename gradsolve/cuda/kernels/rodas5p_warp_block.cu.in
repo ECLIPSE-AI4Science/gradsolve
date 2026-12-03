@@ -1,0 +1,475 @@
+// ======================== warp-cooperative layout (layout="warp", opt-in) ========================
+// One warp per trajectory. Every lane runs the step controller on the same scalars, so control flow
+// is uniform and lanes meet only at phase boundaries (GSW_LANES ... GSW_END = one phase, closed by
+// __syncwarp on the card). The trajectory's vectors live in shared memory (WarpShared). Lane l owns
+// state components l, l + 32, ... in the vector phases; lane 0 runs the serial chain (the emitted LU
+// factor and solves, the ordered error norm). The same phase code compiles as a host emulation (a
+// loop over the 32 lanes inside each phase), which the CPU build runs: lanes run one after another,
+// in the order the card's phases allow, so the host result is the card's arithmetic.
+// GSW_MATVEC 1: the stage field is f(t_i, Y_i) = J(t_i) Y_i, a sparse product over rows with J at the
+// GSW_NCT distinct stage times (lanes 0 .. GSW_NCT-1, one time each); the build checked that the
+// right-hand side is homogeneous linear in y. GSW_MATVEC 0: the generated field on lane 0 (any
+// right-hand side; the per-thread kernel's arithmetic). Everything else is the per-thread kernel's
+// arithmetic term for term: same emitted LU, solve and stage-vector expressions; maxima and ANDs
+// are order-free; the error norm is summed in order on lane 0.
+#define GS_LAYOUT_WARP 1
+@GSW_DEFINES@
+#ifdef __CUDA_ARCH__
+  #define GSW_T(name, i) __ldg(&name##_d[i])   // read-only data path: lane-divergent indices are fine
+  #define GSW_LANES { const int lane = (int)(threadIdx.x & 31u);
+  #define GSW_END } __syncwarp();
+  // warp-wide AND / max of one value per lane, inside a phase (every lane gets the result)
+  #define GSW_RED_AND(acc, x) (acc) = __all_sync(0xffffffffu, (x) != 0)
+  #define GSW_RED_MAX(acc, x) (acc) = gsw_warp_max(x)
+#else
+  #define GSW_T(name, i) (name##_h[i])
+  #define GSW_LANES for (int lane = 0; lane < 32; ++lane) {
+  #define GSW_END }
+  // host emulation: the lanes' values folded in lane order (the identities 1 and 0 start the folds; max is order-free)
+  #define GSW_RED_AND(acc, x) (acc) = (acc) & ((x) != 0)
+  #define GSW_RED_MAX(acc, x) (acc) = fmax((acc), (x))
+#endif
+#ifdef __CUDA_ARCH__
+// max over the warp by butterfly shuffles (fmax: order-free for the non-negative partials it combines)
+__device__ inline real gsw_warp_max(real x) {
+  for (int o = 16; o > 0; o >>= 1) x = fmax(x, __shfl_xor_sync(0xffffffffu, x, o));
+  return x;
+}
+#endif
+
+@GSW_TABLES@
+
+struct WarpShared {
+  real J[GSW_NCT][NNZ_M];      // J at the distinct stage times, slot layout (J's slots only)
+  real v[NSLOT];               // M, then its LU factors
+#if GS_RESIDUAL_CHECK
+  real vm[NNZ_M];              // unfactored copy of M
+#endif
+  real u[8][DIM];              // stage vectors; u[0..2] := dense vectors on a step with a save
+  real y[DIM], ynew[DIM], err[DIM], ya[DIM], rhs[DIM];
+#if !GSW_MATVEC
+  real fa[DIM];
+#endif
+#if HAS_DFDT
+  real ft[DIM];
+#endif
+#if GS_PIVOT_SCALED
+  real rs[DIM];
+#endif
+  real enorm;
+  int ok;
+};
+
+// The card's view of a warp's WarpShared: the same address, derived from the dynamic shared-memory
+// array so that the compiler emits shared-space loads in every function that uses it.
+#ifdef __CUDACC__
+extern __shared__ double gsw_smem[];
+#endif
+HD inline WarpShared* gsw_sh(WarpShared* p) {
+#ifdef __CUDA_ARCH__
+  (void)p;
+  return reinterpret_cast<WarpShared*>(gsw_smem) + (threadIdx.x >> 5);
+#else
+  return p;
+#endif
+}
+
+// row i of the unfactored M times x, terms in lu_matvec's order
+HD inline real gsw_mrowdot(const real* REST m, const real* REST x, int i) {
+  const int q0 = GSW_T(gsw_mptr, i), q1 = GSW_T(gsw_mptr, i + 1);
+  real acc = m[GSW_T(gsw_mslot, q0)] * x[GSW_T(gsw_mcol, q0)];
+  for (int q = q0 + 1; q < q1; ++q) acc = acc + m[GSW_T(gsw_mslot, q)] * x[GSW_T(gsw_mcol, q)];
+  return acc;
+}
+#if GS_RESIDUAL_CHECK == 1
+// row i of lu_residual_ok (componentwise), same terms and order
+HD inline int gsw_mrowres(const real* REST m, const real* REST x, const real* REST b, int i, real tol) {
+  const int q0 = GSW_T(gsw_mptr, i), q1 = GSW_T(gsw_mptr, i + 1);
+  real r = b[i], a = fabs(b[i]);
+  for (int q = q0; q < q1; ++q) {
+    const real mx = m[GSW_T(gsw_mslot, q)] * x[GSW_T(gsw_mcol, q)];
+    r = r - mx;
+    a = a + fabs(mx);
+  }
+  return fabs(r) <= tol * a;
+}
+#endif
+#if GSW_MATVEC
+// row i of J times x (columns ascending); an empty row is an identically zero component
+HD inline real gsw_jrowdot(const real* REST J, const real* REST x, int i) {
+  const int q0 = GSW_T(gsw_jptr, i), q1 = GSW_T(gsw_jptr, i + 1);
+  if (q0 == q1) return (real)0;
+  real acc = J[GSW_T(gsw_jslot, q0)] * x[GSW_T(gsw_jcol, q0)];
+  for (int q = q0 + 1; q < q1; ++q) acc = acc + J[GSW_T(gsw_jslot, q)] * x[GSW_T(gsw_jcol, q)];
+  return acc;
+}
+#endif
+@GSW_STAGE_TIME@
+#if GS_SAVES
+HD inline void gsw_dense_inplace_one(real (*u)[DIM], int d) {
+@GSW_DENSE_ONE@
+}
+#endif
+
+// One attempted step, warp-cooperative. On return (all lanes) sh->ynew and sh->err hold the order-5
+// solution and the error vector, or NaN when the LU safety checks fail (then false).
+HD inline bool gsw_attempt(WarpShared* sh_arg, real t, real h, const real* REST p, const real* REST tab) {
+  WarpShared* REST sh = gsw_sh(sh_arg);
+  real (*u)[DIM] = sh->u;
+  real* y = sh->y;
+  real* ynew = sh->ynew;
+  real* err = sh->err;
+  real* ya = sh->ya;
+  real* rhs = sh->rhs;
+#if HAS_DFDT
+  const real* ft = sh->ft;
+#endif
+  (void)ya; (void)rhs;
+  // A: the Jacobian at the distinct stage times (one lane each); df/dt at t
+  GSW_LANES
+    if (lane < GSW_NCT) jac_slots(gsw_stage_time(lane, t, h), y, p, tab, sh->J[lane]);
+#if HAS_DFDT
+    if (lane == GSW_NCT) dfdt(t, y, p, tab, sh->ft);
+#endif
+  GSW_END
+  // B: M = I/(h gamma) - J(t) over the slots, and its unfactored copy
+  const real sdiag = (real)1 / (h * (real)RODAS5P_GAMMA);
+  GSW_LANES
+    for (int s = lane; s < NSLOT; s += 32) {
+      real vv = GSW_T(gsw_slotj, s) ? sh->J[0][s] : (real)0;
+      vv = -vv;
+      if (GSW_T(gsw_isdiag, s)) vv += sdiag;
+      sh->v[s] = vv;
+#if GS_RESIDUAL_CHECK
+      if (s < NNZ_M) sh->vm[s] = vv;
+#endif
+    }
+  GSW_END
+  real mnorm = (real)0;            // ||M||_inf (normwise_cheap)
+  (void)mnorm;
+#if GS_PIVOT_SCALED || GS_RESIDUAL_CHECK == 3
+  // C: row scale and ||M||_inf, rows over lanes
+  GSW_LANES
+    real mx = (real)0;
+    for (int i = lane; i < DIM; i += 32) {
+      const int q0 = GSW_T(gsw_mptr, i), q1 = GSW_T(gsw_mptr, i + 1);
+#if GS_PIVOT_SCALED
+      real r = fabs(sh->v[GSW_T(gsw_mslot, q0)]);
+      for (int q = q0 + 1; q < q1; ++q) r = fmax(r, fabs(sh->v[GSW_T(gsw_mslot, q)]));
+      sh->rs[i] = r;
+#endif
+#if GS_RESIDUAL_CHECK == 3
+      real a = fabs(sh->vm[GSW_T(gsw_mslot, q0)]);
+      for (int q = q0 + 1; q < q1; ++q) a = a + fabs(sh->vm[GSW_T(gsw_mslot, q)]);
+      mx = fmax(mx, a);
+#endif
+    }
+    GSW_RED_MAX(mnorm, mx);
+  GSW_END
+#endif
+  // D: LU factor on lane 0 (the emitted straight-line code), then the pivot test over pivots
+  GSW_LANES
+    if (lane == 0) lu_factor(sh->v);
+  GSW_END
+  int pivok = 1;
+  GSW_LANES
+    int okl = 1;
+    for (int i = lane; i < DIM; i += 32) {
+      const real dv = sh->v[GSW_T(gsw_dslot, i)];
+#if GS_PIVOT_SCALED && LU_DIAG_RECIPROCAL
+      okl = okl & (isfinite(dv) && dv != (real)0 && fabs(dv) * ((real)LU_PIVOT_RTOL * sh->rs[i]) <= (real)1);
+#elif GS_PIVOT_SCALED
+      okl = okl & (isfinite(dv) && dv != (real)0 && fabs(dv) >= (real)LU_PIVOT_RTOL * sh->rs[i]);
+#else
+      okl = okl & (isfinite(dv) && dv != (real)0);
+#endif
+    }
+    GSW_RED_AND(pivok, okl);
+  GSW_END
+  if (!pivok) GSW_FAIL
+@GSW_STAGES@
+  return true;
+}
+
+// The stepper over one trajectory (every lane holds the same copy; the vectors are in sh).
+struct WarpStepper {
+  WarpShared* sh;
+  const real* p;
+  const real* tab;
+  real rtol, atol;
+#if GS_SAVES
+  const real* ts;
+  const real* srow;
+#if GS_LIVE
+  const int* live;
+#endif
+  GS_SREAL* S;
+  long long sn, col;
+  int nsave, ptr;
+  HD void emit(int j, real tj, const real* ys) {
+    real out[NSRC];
+    sources(tj, ys, p, srow + (long long)j * NSROW, out);
+    for (int c = 0; c < NSRC; ++c) S[((long long)j * NSRC + c) * sn + col] = GS_SCAST(out[c]);
+  }
+#if GS_LIVE
+  HD void emit_zero(int j) {
+    for (int c = 0; c < NSRC; ++c) S[((long long)j * NSRC + c) * sn + col] = (GS_SREAL)0;
+  }
+#endif
+  HD void emit_nan(int j) {
+    for (int c = 0; c < NSRC; ++c) S[((long long)j * NSRC + c) * sn + col] = (GS_SREAL)NAN;
+  }
+#endif
+  HD bool attempt(real t, real h, real* enorm) {
+    const bool okA = gsw_attempt(sh, t, h, p, tab);
+    WarpShared* sh = gsw_sh(this->sh);
+    GSW_LANES
+      if (lane == 0) {
+        const real* y = sh->y;
+        const real* ynew = sh->ynew;
+        const real* err = sh->err;
+#if GS_CONTROLLER == 0
+        bool fin = okA;
+        for (int d = 0; d < DIM && fin; ++d) fin = isfinite(ynew[d]) && isfinite(err[d]);
+        sh->enorm = fin ? norm_gradsolve(y, ynew, err, rtol, atol) : (real)NAN;
+        sh->ok = fin ? 1 : 0;
+#else
+        sh->enorm = okA ? norm_gravitax(y, ynew, err, p, rtol, atol) : (real)INFINITY;
+        sh->ok = okA ? 1 : 0;
+#endif
+      }
+    GSW_END
+    *enorm = sh->enorm;
+    return sh->ok != 0;
+  }
+#if GS_SAVES
+  HD void accept(real t, real h, real tn) {
+    WarpShared* sh = gsw_sh(this->sh);
+    if (ptr < nsave && ts[ptr] <= tn) {         // this step contains a save: D_r once
+      GSW_LANES
+        for (int q = lane; q < GSW_NUSED; q += 32) gsw_dense_inplace_one(sh->u, GSW_T(gsw_used, q));
+      GSW_END
+      int p1 = ptr;
+      while (p1 < nsave && ts[p1] <= tn) ++p1;
+      for (int base = ptr; base < p1; base += 32) {   // lane j takes save base + j
+        GSW_LANES
+          const int j = base + lane;
+          if (j < p1) {
+#if GS_LIVE
+            if (!live[j]) emit_zero(j); else
+#endif
+            {
+              real ys[DIM];
+              dense_point(sh->y, sh->ynew, sh->u, (ts[j] - t) / h, ys);
+              emit(j, ts[j], ys);
+            }
+          }
+        GSW_END
+      }
+      ptr = p1;
+    }
+    GSW_LANES
+      for (int d = lane; d < DIM; d += 32) sh->y[d] = sh->ynew[d];
+    GSW_END
+  }
+#else
+  HD void accept() {
+    WarpShared* sh = gsw_sh(this->sh);
+    GSW_LANES
+      for (int d = lane; d < DIM; d += 32) sh->y[d] = sh->ynew[d];
+    GSW_END
+  }
+#endif
+  HD void trace(int, real, real, real) {}
+};
+
+// One trajectory (solve_one's statuses and save rules). y is read from yin[d * yis] and written to
+// yout[d * yos]; on the host they may alias.
+HD inline int gsw_solve_core(WarpShared* sh_arg, const real* yin, long long yis, real* yout, long long yos,
+                             const real* REST p, const real* REST tab, real t0, real t1, real dt0,
+                             real rtol, real atol, int max_steps, int* na, int* nr
+#if GS_SAVES
+                             , const SaveCtx* sv
+#endif
+                             ) {
+  WarpShared* sh = gsw_sh(sh_arg);
+  WarpStepper s;
+  s.sh = sh; s.p = p; s.tab = tab; s.rtol = rtol; s.atol = atol;
+  GSW_LANES
+    for (int d = lane; d < DIM; d += 32) sh->y[d] = yin[(long long)d * yis];
+  GSW_END
+#if GS_SAVES
+  bool outside = false;
+  s.ts = sv->ts; s.srow = sv->srow; s.S = sv->S; s.sn = sv->sn; s.col = sv->col;
+  s.nsave = sv->nsave; s.ptr = 0;
+#if GS_LIVE
+  s.live = sv->live;
+#endif
+  {
+    int p0 = 0;
+    while (p0 < s.nsave && s.ts[p0] < t0) {
+#if GS_LIVE
+      if (s.live[p0]) outside = true;
+#else
+      outside = true;
+#endif
+      ++p0;
+    }
+    int p1 = p0;
+    while (p1 < s.nsave && s.ts[p1] == t0) ++p1;
+    GSW_LANES
+      if (lane == 0) {
+        for (int j = 0; j < p1; ++j) {
+#if GS_LIVE
+          if (!s.live[j]) { s.emit_zero(j); continue; }
+#endif
+          if (j < p0) s.emit_nan(j); else s.emit(j, t0, sh->y);
+        }
+      }
+    GSW_END
+    s.ptr = p1;
+  }
+#endif
+  int st = drive(s, t0, t1, dt0, max_steps, na, nr);
+  bool fin = true;
+  for (int d = 0; d < DIM; ++d) fin = fin && isfinite(sh->y[d]);
+  if (st == 0 && !fin) st = 3;
+#if GS_SAVES
+  for (int j = s.ptr; j < s.nsave; ++j) {
+#if GS_LIVE
+    if (!s.live[j]) continue;
+#endif
+    if (s.ts[j] > t1) outside = true;
+  }
+  GSW_LANES
+    if (lane == 0) {
+      for (int j = s.ptr; j < s.nsave; ++j) {
+#if GS_LIVE
+        if (!s.live[j]) { s.emit_zero(j); continue; }
+#endif
+        s.emit_nan(j);
+      }
+    }
+  GSW_END
+  if (st == 0 && outside) st = 4;
+#endif
+  GSW_LANES
+    for (int d = lane; d < DIM; d += 32) yout[(long long)d * yos] = sh->y[d];
+  GSW_END
+  return st;
+}
+
+#ifndef __CUDACC__
+// Host emulation entry with solve_one's signature (the CPU build's loop over trajectories calls it).
+inline int solve_one_warp(real* y, const real* p, const real* tab, real t0, real t1, real dt0, real rtol,
+                          real atol, int max_steps, int* na, int* nr
+#if GS_SAVES
+                          , const SaveCtx* sv
+#endif
+                          ) {
+  static thread_local WarpShared shm;   // about 20 KB: off the host stack
+  return gsw_solve_core(&shm, y, 1, y, 1, p, tab, t0, t1, dt0, rtol, atol, max_steps, na, nr
+#if GS_SAVES
+                        , sv
+#endif
+                        );
+}
+#else
+#include <cstdio>
+// One warp per trajectory: warp w of the grid integrates trajectory w (SoA I/O, column w).
+extern "C" __global__ void rodas5p_warp_kernel(
+    const real* __restrict__ y0, const real* __restrict__ p, const real* __restrict__ t0,
+    const real* __restrict__ t1, const real* __restrict__ dt0, const real* __restrict__ rtol,
+    const real* __restrict__ atol, const real* __restrict__ tab, const int* __restrict__ group,
+#if GS_SAVES
+    const real* __restrict__ tsave, const real* __restrict__ srctab, GS_SREAL* __restrict__ S,
+    int nsave, const int* __restrict__ sdst, long long ssn, long long scs,
+#if GS_LIVE
+    const int* __restrict__ live,
+#endif
+#endif
+    real* __restrict__ yf, int* __restrict__ nacc, int* __restrict__ nrej,
+    int* __restrict__ status, int n, int max_steps) {
+  const long long tid = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (tid >= n) return;                         // the whole warp leaves together
+  WarpShared* sh = reinterpret_cast<WarpShared*>(gsw_smem) + (threadIdx.x >> 5);
+  real pl[NPARAM + 1];
+  for (int c = 0; c < NPARAM; ++c) pl[c] = p[(long long)c * n + tid];
+  const real* tb = (NTAB > 0) ? tab + (long long)group[tid] * (long long)NTAB : tab;
+#if GS_SAVES
+  SaveCtx sv;
+  sv.ts = tsave + (long long)group[tid] * nsave;
+  sv.srow = srctab + (long long)group[tid] * nsave * NSROW;
+  sv.S = S; sv.sn = ssn; sv.col = (long long)(sdst ? sdst[tid] : tid) * scs; sv.nsave = nsave;
+#if GS_LIVE
+  sv.live = live + (long long)group[tid] * nsave;
+#endif
+#endif
+  int na = 0, nr = 0;
+  const int st = gsw_solve_core(sh, y0 + tid, n, yf + tid, n, pl, tb, t0[tid], t1[tid], dt0[tid], rtol[tid],
+                                atol[tid], max_steps, &na, &nr
+#if GS_SAVES
+                                , &sv
+#endif
+                                );
+  if ((threadIdx.x & 31u) == 0u) { nacc[tid] = na; nrej[tid] = nr; status[tid] = st; }
+}
+
+// Launch geometry: block = whole warps (rounded down to a multiple of 32, at least 32), one WarpShared per warp in
+// dynamic shared memory, opted in above 48 KB on every launch (a few microseconds; the attribute is per device and
+// per loaded library). Internal linkage on purpose: a static local of an inline function is one object for every
+// library in the process (a GNU unique symbol), so a second build with the same WarpShared size skipped its own
+// opt-in and its launch failed with "invalid argument" (30 Nov, H200, the fmad=false builds after the fmad=true ones).
+// Returns nullptr, or why the launch cannot be made (the handler returns it; nothing is launched).
+static char gsw_why_buf[480];
+static const char* gsw_launch_setup(long long n, int* grid, int* bs, size_t* smem) {
+  int b = (*bs / 32) * 32;
+  if (b < 32) b = 32;
+  if (b > 1024) b = 1024;
+  const int wpb = b / 32;
+  *bs = b;
+  *grid = (int)((n + wpb - 1) / wpb);
+  *smem = (size_t)wpb * sizeof(WarpShared);
+  cudaFuncAttributes fa;
+  cudaError_t e = cudaFuncGetAttributes(&fa, rodas5p_warp_kernel);
+  if (e != cudaSuccess) {
+    snprintf(gsw_why_buf, sizeof(gsw_why_buf), "cudaFuncGetAttributes: %s", cudaGetErrorString(e));
+    (void)cudaGetLastError();
+    return gsw_why_buf;
+  }
+  if (b > fa.maxThreadsPerBlock) {
+    snprintf(gsw_why_buf, sizeof(gsw_why_buf), "block %d exceeds the warp kernel's maxThreadsPerBlock %d "
+             "(%d registers per thread)", b, fa.maxThreadsPerBlock, fa.numRegs);
+    return gsw_why_buf;
+  }
+  if (*smem > (size_t)48 * 1024) {
+    e = cudaFuncSetAttribute(rodas5p_warp_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)*smem);
+    if (e == cudaSuccess) e = cudaFuncGetAttributes(&fa, rodas5p_warp_kernel);
+    if (e != cudaSuccess || (size_t)fa.maxDynamicSharedSizeBytes < *smem) {
+      snprintf(gsw_why_buf, sizeof(gsw_why_buf), "shared-memory opt-in for block %d (%zu bytes = %d warps x %zu): %s, "
+               "kernel max dynamic shared memory now %d bytes", b, *smem, wpb, sizeof(WarpShared),
+               e != cudaSuccess ? cudaGetErrorString(e) : "accepted but not applied", (int)fa.maxDynamicSharedSizeBytes);
+      (void)cudaGetLastError();
+      return gsw_why_buf;
+    }
+  }
+  return nullptr;
+}
+// Why a launch failed: the error, the launch geometry and the kernel's and device's limits.
+static const char* gsw_launch_report(cudaError_t e0, int grid, int bs, size_t smem) {
+  cudaFuncAttributes fa;
+  const bool okf = cudaFuncGetAttributes(&fa, rodas5p_warp_kernel) == cudaSuccess;
+  int dev = -1, optin = -1;
+  if (cudaGetDevice(&dev) == cudaSuccess)
+    (void)cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+  (void)cudaGetLastError();
+  snprintf(gsw_why_buf, sizeof(gsw_why_buf), "%s (grid %d, block %d, dynamic shared memory %zu bytes = %d warps x %zu; "
+           "kernel: max dynamic shared %d bytes, %d registers, %zu bytes local per thread, max %d threads per block; "
+           "device %d per-block opt-in limit %d bytes)", cudaGetErrorString(e0), grid, bs, smem, bs / 32,
+           sizeof(WarpShared), okf ? (int)fa.maxDynamicSharedSizeBytes : -1, okf ? fa.numRegs : -1,
+           okf ? (size_t)fa.localSizeBytes : (size_t)0, okf ? fa.maxThreadsPerBlock : -1, dev, optin);
+  return gsw_why_buf;
+}
+#endif
+// ====================== end of the warp-cooperative layout ======================
+

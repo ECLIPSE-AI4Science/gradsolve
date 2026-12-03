@@ -11,6 +11,7 @@ descriptive string.
 """
 from __future__ import annotations
 
+import functools
 from dataclasses import dataclass
 from typing import Callable, Optional
 
@@ -97,6 +98,17 @@ ENGINE_REGISTRY: dict[str, EngineSpec] = {
     "fixed_step_imex": _spec(_fixed_step_imex_mod),
     "diffrax": _spec(_diffrax_fallback_mod),
     "warp_ode": _spec(warp_ode),
+    # Opt-in fused Verner 7(6) explicit kernel: same field routing and forward contract as
+    # warp_ode, but the higher-order tableau (fewer accepted steps at a fixed tolerance). The
+    # engine name carries the method, following vern7_replay. NOT an auto-routing target —
+    # choose_engine/DECISION_MAP never return it; reachable only by explicit
+    # engine="warp_vern7". Its reverse records the Vern7 mesh with the fused kernel and replays
+    # it with vern7_advance in JAX (make_replay_closure/make_replay_kernel with tableau="vern7").
+    "warp_vern7": EngineSpec(
+        name="warp_vern7",
+        supports=warp_ode.supports,
+        solve=functools.partial(warp_ode.solve, tableau="vern7"),
+    ),
     "warp_rosenbrock": _spec(warp_rosenbrock),
     # Forward-ONLY hand-CUDA Tsit5 lane (the fast forward-throughput lane). No _api_reverse
     # -> _spec gives reverse=None -> grad_closure(engine="cuda_tsit5") raises (the contract).
@@ -174,7 +186,9 @@ def _ensure_fused_field(problem, params, fused, reasons: list) -> None:
 
     ``n_params`` is read from the batched ``params`` (shape ``(n, P)``) — the library
     ``Problem`` protocol (``gradsolve/base.py``) exposes only ``name/dim/t0/t1/is_stiff/f_jax``,
-    NOT ``n_params`` — exactly as the stiff ``_launch`` reads ``P`` off ``params``. A problem
+    NOT ``n_params`` — the same ``P`` the explicit ``_launch`` reads off ``params`` and the
+    stiff field is then registered with (the stiff ``_launch`` reads it back off the registry).
+    A problem
     already served by a fused engine (a built-in or a prior ``register_jax_field``) needs no
     translation, and an installation without Warp has no fused path, so both short-circuit.
     """
@@ -209,11 +223,13 @@ def _ensure_fused_field(problem, params, fused, reasons: list) -> None:
     # kernel-build time), so without this an UnsupportedRHS would only surface deep inside
     # routing. The eager call primes jax_field's cache, so a later build (or a fused=True
     # registration) for the run precision reuses it (same args -> same key). Args mirror the
-    # builders exactly for that cache reuse: the stiff field takes a length-dim vecP
-    # (n_params=dim); the Jacobian takes n_params.
+    # builders exactly for that cache reuse: the stiff field and its Jacobian both take a
+    # length-n_params vecP (n_params may exceed dim). Tracing the field with n_params (not
+    # dim) is required, not cosmetic: with n_params > dim a length-dim p is shorter than
+    # f_jax indexes, which raises an IndexError from inside f_jax and crashes solve.
     try:
         if problem.is_stiff:
-            jaxpr_to_warp_field(problem.f_jax, problem.dim, problem.dim, wp_scalar=wp.float64)
+            jaxpr_to_warp_field(problem.f_jax, problem.dim, n_params, wp_scalar=wp.float64)
             jaxpr_to_warp_jacobian(problem.f_jax, problem.dim, n_params, wp_scalar=wp.float64)
         else:
             jaxpr_to_warp_field(problem.f_jax, problem.dim, n_params, wp_scalar=wp.float64)
@@ -237,13 +253,16 @@ def _ensure_fused_field(problem, params, fused, reasons: list) -> None:
 # Naming one of those engines explicitly WITH saveat set raises rather than silently
 # ignoring saveat or silently rerouting.
 #
-# The two lists differ because the same engine NAME already means different things in the
-# two entry points (this predates saveat): in solve(), "warp_ode"/"warp_rosenbrock" are the
-# fused forward kernels; in grad_closure() they name the record-and-replay reverse lanes,
-# which ARE dense-capable.
+# The fused EXPLICIT kernels ("warp_ode", "warp_vern7") now carry dense output in one launch
+# (L2: in-kernel bracket-and-re-step); solve(engine=..., saveat=ts) on them routes to the
+# single fused launch, so they are no longer listed here. The fused STIFF kernel
+# ("warp_rosenbrock") stays final-state-only until the L2 stiff half lands. The lists still
+# differ from the grad list because the same engine NAME means different things in the two
+# entry points (this predates saveat): in grad_closure() "warp_ode"/"warp_rosenbrock" name
+# the record-and-replay reverse lanes, which are dense-capable.
 _SAVEAT_INCAPABLE_SOLVE = frozenset({
-    "diffrax", "cuda_tsit5", "cuda_rosenbrock23", "warp_ode", "warp_rosenbrock",
-    "fused_rosenbrock_backward",
+    "diffrax", "cuda_tsit5", "cuda_rosenbrock23",
+    "warp_rosenbrock", "fused_rosenbrock_backward",
 })
 _SAVEAT_INCAPABLE_GRAD = frozenset({
     "diffrax", "cuda_tsit5", "cuda_rosenbrock23", "fused_rosenbrock_backward",
@@ -256,7 +275,7 @@ _SAVEAT_INCAPABLE_GRAD = frozenset({
 # throughout, and the fixed scans/diffrax are driven at whatever dtype the caller supplies —
 # none of them can honour an f32 request, so they raise rather than return f64 under an f32
 # label.
-_F32_CAPABLE = frozenset({"warp_ode", "warp_replay", "warp_rosenbrock"})
+_F32_CAPABLE = frozenset({"warp_ode", "warp_vern7", "warp_replay", "warp_rosenbrock"})
 
 
 def _reject_incapable_precision(name: str, precision: str) -> None:
@@ -322,10 +341,12 @@ def solve(
     saveat : array_like, optional
         Sorted output times within ``[t0, t1]``. When given, the result carries
         ``y_saved (n, k, dim)`` + ``ts_saved (k,)`` (host NumPy) alongside ``y_final``, and
-        ``engine='auto'`` routes to a dense-capable JAX scan/replay lane. Naming a
-        final-state-only engine (the fused Warp kernels, ``cuda_tsit5``, ``diffrax``)
-        explicitly with ``saveat`` set raises ``ValueError``. ``None`` (default) returns the
-        final state only.
+        ``engine='auto'`` routes to a dense-capable JAX scan/replay lane. The fused explicit
+        engines ``'warp_ode'`` and ``'warp_vern7'`` produce ``y_saved`` in one kernel launch
+        (in-kernel re-step) on a registered field, and reroute to their replay lane on an
+        unregistered one. The remaining final-state-only engines (``'warp_rosenbrock'``,
+        ``cuda_tsit5``, ``diffrax``) named explicitly with ``saveat`` set raise
+        ``ValueError``. ``None`` (default) returns the final state only.
     saveat_dense : bool, default False
         Opt in to the method's own continuous extension instead of bracket-and-re-step, which
         deletes the one extra solver step per requested time. Implemented only on
@@ -456,6 +477,20 @@ def _solve_saveat(problem, y0, params, *, saveat, engine, rtol, atol, device, ba
             f"unknown engine {engine!r}; known: {sorted(ENGINE_REGISTRY)} + 'warp_replay'")
     ts = validate_saveat(saveat, problem.t0, problem.t1)
 
+    # Named fused EXPLICIT engines carry dense output in one kernel launch (L2:
+    # in-kernel re-step), not the record + replay two integrations. On a supported problem
+    # run that single launch; on an unsupported one fall through to the replay reroute below
+    # with reason "engine-does-not-support-problem".
+    if engine in ("warp_ode", "warp_vern7"):
+        spec = ENGINE_REGISTRY[engine]
+        if spec.supports(problem):
+            if saveat_dense:
+                _reject_incapable_saveat_dense(engine)
+            res = spec.solve(problem, y0, params, rtol=rtol, atol=atol, device=device,
+                             saveat=ts)
+            res.solver = engine
+            return _stamp_route(res, engine, engine, [])
+
     name, reasons = _route_reverse(
         problem, engine, batch_n=batch_n, accuracy_target=accuracy_target)
     if saveat_dense:
@@ -584,6 +619,14 @@ def _reverse_for(name):
             _warp_replay.make_replay_closure(
                 problem, y0, params, rtol=rtol, atol=atol, device=device, remat=remat)
 
+    if name == "warp_vern7":
+        # Same record-and-replay reverse as warp_ode, but the Vern7 mesh: record with the
+        # fused Vern7 kernel and replay with vern7_advance in JAX.
+        return lambda problem, y0, params, *, rtol, atol, device, remat=False: \
+            _warp_replay.make_replay_closure(
+                problem, y0, params, rtol=rtol, atol=atol, device=device, remat=remat,
+                tableau="vern7")
+
     if name == "warp_rosenbrock":
         # make_rosenbrock_replay_closure already accepts rtol/atol and forwards them
         # to record_rosenbrock, which controls the mesh density.
@@ -659,6 +702,13 @@ def _reverse_kernel_for(name):
             _warp_replay.make_replay_kernel(
                 problem, y0, params, rtol=rtol, atol=atol, device=device, remat=remat,
                 saveat=saveat, precision=precision)
+
+    if name == "warp_vern7":
+        return lambda problem, y0, params, *, rtol, atol, device, remat=False, saveat=None, \
+            precision="float64": \
+            _warp_replay.make_replay_kernel(
+                problem, y0, params, rtol=rtol, atol=atol, device=device, remat=remat,
+                saveat=saveat, precision=precision, tableau="vern7")
 
     if name == "warp_rosenbrock":
         return lambda problem, y0, params, *, rtol, atol, device, remat=False, saveat=None, \
@@ -986,7 +1036,9 @@ def grad_closure(
     # If a non-replay named engine doesn't support the problem, fall back.
     # warp_replay has no entry in ENGINE_REGISTRY, so we check only registry engines.
     if name in ENGINE_REGISTRY and not ENGINE_REGISTRY[name].supports(problem):
-        name = _fallback(problem, need_grad=True)
+        # warp_vern7 without a registered field falls back to the general high-order
+        # replay lane (vern7_replay), not the order-5 tsit5_replay, so the method matches.
+        name = "vern7_replay" if name == "warp_vern7" else _fallback(problem, need_grad=True)
         reasons.append("engine-does-not-support-problem")
 
     # remat policy: None -> auto via choose_remat (consumed by the warp and rodas5p replay

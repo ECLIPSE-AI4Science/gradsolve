@@ -128,6 +128,9 @@ class SolveResult:
     route : Route, optional
         The routing record (see :class:`Route`); ``None`` unless produced by
         ``gradsolve.solve``.
+    status : np.ndarray, optional
+        Per-trajectory exit status (0 reached t1, 1 exhausted max_steps, 2 step
+        underflow); ``None`` for engines that do not report one.
     """
 
     # Final state per trajectory, shape (n, dim).
@@ -150,6 +153,9 @@ class SolveResult:
     # Where the request went (requested engine, engine that ran, why they differ). Stamped by
     # gradsolve.solve(); None when a Backend's own solve() built the result directly.
     route: Optional[Route] = None
+    # Per-trajectory exit status (0 reached t1, 1 exhausted max_steps, 2 step underflow).
+    # None for engines that do not report one; defaulted so every existing construction stays valid.
+    status: Optional[np.ndarray] = None
 
 
 class Backend(Protocol):

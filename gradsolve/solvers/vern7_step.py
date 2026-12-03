@@ -28,7 +28,7 @@ from gradsolve.solvers.method import Method, StepResult
 # / bi6 / bi7 from the source file are the lazy interpolant and are intentionally dropped).
 # Transcribed verbatim from the cited CoeffsOnlyFLOAT file, remapping Verner's 1-based
 # a[i,j]/b/bh notation to 0-based tuples. The node-consistency test (sum of each A-row == the
-# c-node) and the order-8 convergence test are the acceptance gates: they FAIL loudly on any
+# c-node) and the order-8 convergence test are the acceptance checks: they FAIL loudly on any
 # transcription error. Stage indices are 0-based (stage 0 is at the step start, c_0 == 0.0,
 # A row 0 is empty).
 #

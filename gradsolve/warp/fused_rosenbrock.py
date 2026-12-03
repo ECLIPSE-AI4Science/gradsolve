@@ -36,7 +36,8 @@ import numpy as np
 try:
     import warp as wp
 
-    from gradsolve.warp._warp_rosenbrock import _field_entry, _precision_types
+    from gradsolve.warp._warp_rosenbrock import (
+        _field_entry, _precision_types, field_nparams, param_type)
 
     # Disable FMA contraction (-ffp-contract=fast, Warp's default fuse_fp=True). The fixed-step
     # replay of an AGGRESSIVE adaptive stiff mesh amplifies per-step perturbations (~1.12x/step
@@ -51,6 +52,8 @@ except ImportError:  # warp-less env: import as a stub; the fused lane reports u
     wp = None
     _field_entry = None
     _precision_types = None
+    field_nparams = None
+    param_type = None
     _FUSED_AVAILABLE = False
 
 _D_COEF = 1.0 / (2.0 + np.sqrt(2.0))
@@ -68,6 +71,9 @@ def _build(field_key, dim, precision="float64"):
     if int(dim) != D:
         raise ValueError(f"stiff field {field_key!r} has dim {D}, asked for {dim}")
     field_func, jac_func, vecD, matDD = builder(wp_scalar)
+    # Param vector type: vecD for a built-in field, else the field's own length-max(P, 1)
+    # vecP (matches the field/Jacobian @wp.func signatures and the p_w array in _inputs).
+    param_dtype = param_type(field_key, vecD, wp_scalar)
 
     d_c = wp_scalar(_D_COEF)
     half = wp_scalar(0.5)
@@ -137,7 +143,7 @@ def _build(field_key, dim, precision="float64"):
     @wp.kernel
     def fused_rosenbrock_kernel(
         y0: wp.array(dtype=vecD),
-        params: wp.array(dtype=vecD),
+        params: wp.array(dtype=param_dtype),
         dts: wp.array(dtype=wp_scalar, ndim=2),    # [n, S] frozen recorded mesh (data)
         t0: wp_scalar,
         n_steps: wp.int32,
@@ -163,8 +169,9 @@ def _build(field_key, dim, precision="float64"):
         ----------
         y0 : wp.array(dtype=vecD)
             Initial states, one ``vecD`` per trajectory (length n).
-        params : wp.array(dtype=vecD)
-            Per-trajectory param vector, padded/truncated to width D by ``_inputs``.
+        params : wp.array(dtype=param_dtype)
+            Per-trajectory param vector: width D (padded/truncated by ``_inputs``) for a
+            built-in field, or the field's own width ``max(P, 1)`` for a generated field.
         dts : wp.array(dtype=wp_scalar, ndim=2)
             ``[n, S]`` frozen recorded accepted-dt mesh — DATA, not a differentiable
             function of ``params`` (the frozen-controller note in
@@ -229,16 +236,27 @@ def _inputs(field_key, dim, y0, pvec, dts, precision, device, requires_grad):
     pvec = np.ascontiguousarray(pvec, dtype=np_dtype)
     if pvec.ndim == 1:
         pvec = pvec.reshape(-1, 1)
-    P = pvec.shape[1]
-    if P < D:
-        pvec = np.pad(pvec, ((0, 0), (0, D - P)))
-    elif P > D:
-        pvec = pvec[:, :D]
+    nparams = field_nparams(field_key)
+    if nparams is None:
+        # Built-in field: right-pad with zeros / truncate to width D, exactly as the real
+        # backend's `_launch` does. The padded columns are ignored by autonomous fields.
+        Pcols = pvec.shape[1]
+        if Pcols < D:
+            pvec = np.pad(pvec, ((0, 0), (0, D - Pcols)))
+        elif Pcols > D:
+            pvec = pvec[:, :D]
+    else:
+        # Generated field: the kernel's param arg is the field's own length-max(P, 1) vecP,
+        # so require an exact width -- truncating would drop parameters the field reads.
+        want = max(int(nparams), 1)
+        if pvec.shape[1] != want:
+            raise ValueError(f"field expects (n, {want}) params; got {pvec.shape}")
     pvec = np.ascontiguousarray(pvec, dtype=np_dtype)
     dts = np.ascontiguousarray(dts, dtype=np_dtype)
     n, S = dts.shape
     y0_w = wp.array(y0, dtype=vecD, device=device, requires_grad=requires_grad)
-    p_w = wp.array(pvec, dtype=vecD, device=device, requires_grad=requires_grad)
+    p_w = wp.array(pvec, dtype=param_type(field_key, vecD, wp_scalar),
+                   device=device, requires_grad=requires_grad)
     dts_w = wp.array(dts, dtype=wp_scalar, ndim=2, device=device)
     y_traj = wp.zeros((n, S + 1), dtype=vecD, device=device, requires_grad=requires_grad)
     return kern, seed_kern, seed_vjp_kern, vecD, D, n, S, y0_w, p_w, dts_w, y_traj
@@ -252,7 +270,9 @@ def fused_forward(field_key, dim, y0, pvec, dts, t0, *, device="cpu", precision=
 
 
 def fused_sq_grad(field_key, dim, y0, pvec, dts, t0, *, device="cpu", precision="float64"):
-    """wp.Tape reverse of sum(y_final**2). Returns (grad_y0[n,D], grad_params[n,D])."""
+    """wp.Tape reverse of sum(y_final**2). Returns (grad_y0[n,D], grad_params[n,W]) where
+    W is the kernel's param width: D for a built-in field, max(P, 1) for a generated one
+    (``p_w.grad.numpy()`` already returns that width)."""
     kern, seed_kern, _seed_vjp, vecD, D, n, S, y0_w, p_w, dts_w, y_traj = _inputs(
         field_key, dim, y0, pvec, dts, precision, device, requires_grad=True)
     tape = wp.Tape()
@@ -269,8 +289,10 @@ def fused_vjp(field_key, dim, y0, pvec, dts, t0, gy_final, *, device="cpu", prec
     fused_sq_grad). ``gy_final[n, D]`` is the downstream cotangent dL/dy_final; this seeds
     y_traj.grad[:, s_final, :] = gy_final (instead of fused_sq_grad's hard-coded
     2*y_final = the sum(y**2) cotangent), runs tape.backward(), and returns
-    (grad_y0[n, D], grad_pvec[n, D]) = (dL/dy0, dL/dpvec). The param grad is in the
-    PADDED pvec layout (width D); the caller maps it back to the native param shape.
+    (grad_y0[n, D], grad_pvec[n, W]) = (dL/dy0, dL/dpvec). The param grad has the kernel's
+    param width W: for a built-in field the PADDED pvec layout (width D, the caller maps it
+    back to the native shape); for a generated field the field's own width max(P, 1), which
+    already matches the native (n, P) batch.
     """
     kern, _seed, seed_vjp_kern, vecD, D, n, S, y0_w, p_w, dts_w, y_traj = _inputs(
         field_key, dim, y0, pvec, dts, precision, device, requires_grad=True)

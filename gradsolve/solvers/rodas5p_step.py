@@ -7,6 +7,8 @@ dt==0 identity padding) and the two-tier shape. Recorder is rodas5p_replay.recor
 (jitted host loop), not record_adaptive (RODAS5P_METHOD.needs_jacobian=True enforces this).
 
 Reference: G. Steinebach, BIT Numer. Math. 63:27 (2023), doi:10.1007/s10543-023-00967-x.
+Coefficient source: Rodas5P (Steinebach, 2023). The coefficient values are those published by the
+author with the method in the OrdinaryDiffEq.jl repository (Steinebach, 2023, p. 12).
 Stored-form convention: a = alpha*Gamma^-1, C = diag(Gamma^-1) - Gamma^-1, b = m^T Gamma^-1,
 btilde = (m-mhat)^T Gamma^-1.
 Verified by the shape/stage-count, node (alpha-rowsum==c) + Gamma-rowsum==d checksums, the ROW
@@ -22,10 +24,11 @@ import numpy as np
 from gradsolve.solvers.method import Method, StepResult
 
 # ============================ TABLEAU (stored a/C form) ==============================
-# Rodas5P, 8 stages (Steinebach 2023). The conversion below reproduces the published c/d row
-# sums to ~1e-14, the ROW step matches a Radau reference on a nonlinear stiff problem to
-# ~8e-15, and observed order is 5.
-# The C matrix is stored 8x7 in the source (strictly lower, trailing all-zero column dropped);
+# Rodas5P, 8 stages (Steinebach, 2023). The coefficient values are those published by the author
+# with the method in the OrdinaryDiffEq.jl repository (Steinebach, 2023, p. 12). The conversion
+# below reproduces the published c/d row sums to ~1e-14, the ROW step matches a Radau reference
+# on a nonlinear stiff problem to ~8e-15, and observed order is 5.
+# The C matrix is stored 8x7 below (strictly lower, trailing all-zero column dropped);
 # it is padded to 8x8. b = (last row of A)[:7] + [1]; btilde = e8 (stiffly-accurate structure).
 _S = 8
 RODAS5P_GAMMA_DIAG = 0.21193756319429014
@@ -78,12 +81,13 @@ _GAMMA_ROWSUM = RODAS5P_GAMMA.sum(axis=1)     # gamma_i (incl. the diagonal gamm
 
 # ==================== DENSE-OUTPUT TABLEAU (stored H form) ============================
 # Rodas5P's continuous-extension weights H form a 3x8 array in the same stored convention
-# as A/C. Three dense vectors D_r = sum_i H[r,i] * u_i are formed from the a/C-form stage
-# vectors u_i and interpolated as
+# as A/C, for Rodas5P (Steinebach, 2023). Their values are those published by the author with the
+# method in the OrdinaryDiffEq.jl repository (Steinebach, 2023, p. 12). Three dense vectors
+# D_r = sum_i H[r,i] * u_i are formed from the a/C-form stage vectors u_i and interpolated as
 #     y(Theta) = (1-Theta)*y0 + Theta*(y1 + (1-Theta)*(D1 + Theta*(D2 + Theta*D3)))
-# This driver produces alpha/Gamma increments k_i with u = Gamma @ k (verified against a
-# numpy implementation of the stored-form driver to 1.5e-16 absolute / 4.1e-15 relative),
-# so the conversion for these increments is hd = H @ Gamma.
+# This driver produces alpha/Gamma increments k_i with u = Gamma @ k (verified against the
+# reference driver _reference_stage_vectors in tests/test_rodas5p_dense.py to 1.7e-16 absolute /
+# 4.6e-15 relative), so the conversion for these increments is hd = H @ Gamma.
 _H_STORED = np.array([
     [25.948786856663858, -2.5579724845846235, 10.433815404888879, -2.3679251022685204,
      0.524948541321073, 1.1241088310450404, 0.4272876194431874, -0.17202221070155493],

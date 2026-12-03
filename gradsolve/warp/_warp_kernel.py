@@ -34,12 +34,25 @@ Parity contract (the public contract):
     general fields (1e-10 for Lorenz D=3). Not a logic bug.
 
 The tableau is imported from ``gradsolve.solvers.tsit5_step``, shared with the JAX solvers.
+
+A second explicit tableau, Verner 7(6) (``tableau="vern7"``), is available from the same
+factory: ``_make_kernel(..., tableau="vern7")`` returns a ten-stage no-FSAL body whose
+coefficients are read at code-generation time from ``gradsolve.solvers.vern7_step`` through
+``wp.static``. It shares the kernel signature, the WRMS controller shape and the record
+contract with the Tsit5 body; only the stage block, the recomputed stage 0 and the ``-1/7``
+controller exponent differ. See :func:`_make_vern7_kernel`.
 """
 import functools
 
 import numpy as np
 import warp as wp
 
+from gradsolve.solvers.vern7_step import (  # Verner 7(6) tableau, shared with the JAX Vern7 lane
+    VERN7_A as _V7A,
+    VERN7_B as _V7B,
+    VERN7_C as _V7C,
+    VERN7_E as _V7E,
+)
 from gradsolve.solvers.tsit5_step import (  # tableau shared with the JAX solvers
     _A21,
     _A31,
@@ -292,8 +305,8 @@ def field_dim(field_key):
 
 
 @functools.lru_cache(maxsize=None)
-def _make_kernel(field_key, D, precision, vecp_P=None):
-    """Build (once, cached) the adaptive-Tsit5 kernel for ``(field_key, D, precision)``.
+def _make_kernel(field_key, D, precision, vecp_P=None, tableau="tsit5"):
+    """Build (once, cached) the adaptive explicit kernel for ``(field_key, D, precision)``.
 
     Returns ``(kernel, vecD, wp_scalar, np_dtype)``. The controller body follows
     ``tsit5_adaptive`` in ``gradsolve/solvers/tsit5_replay.py`` (FSAL, WRMS, I-controller,
@@ -301,6 +314,20 @@ def _make_kernel(field_key, D, precision, vecp_P=None):
     and the WRMS norm is a ``for i in range(D)`` reduction with ``/ D``
     (same association as the reference's ``np.mean((e/sc)**2)``). Typed literals use the
     closed-over ``wp_scalar`` (``wp.float64`` for f64; ``wp.float32`` for f32).
+
+    ``tableau`` selects the explicit Runge-Kutta pair: ``"tsit5"`` (the default, 5(4) with
+    FSAL) or ``"vern7"`` (Verner 7(6), 10 stages, no FSAL). The Vern7 body is the Tsit5 body
+    with three changes: the ten Verner stages replace the seven Tsit5 stages (coefficients
+    read at code-generation time from ``gradsolve.solvers.vern7_step`` through
+    ``wp.static(VERN7_A[i][j])``, so the tableau is never retyped; terms whose coefficient is
+    exactly 0.0 are omitted, which is bit-safe because ``x + 0.0*k == x`` for finite ``k``);
+    stage 0 is ``field_func(t, y, p)`` recomputed after every accept instead of the reused
+    FSAL stage; and the I-controller exponent is ``-1/7`` (``error_order + 1 == 7``) instead
+    of ``-0.2``. The accept/reject sequence is bit-identical to
+    ``method.record_adaptive(VERN7_METHOD, ...)`` on every trajectory. Any other tableau name
+    raises ValueError. ``tableau`` is a fifth argument defaulting to ``"tsit5"`` and is passed
+    only when it is ``"vern7"`` (see ``warp_ode._precision_spec``), so the Tsit5 kernels' and
+    the built-ins' lru_cache keys and bodies are byte-identical.
 
     ``vecp_P`` selects the per-trajectory param type: ``None`` (the default, and the
     only value the built-ins ever pass) keeps the scalar param
@@ -311,6 +338,9 @@ def _make_kernel(field_key, D, precision, vecp_P=None):
     the built-ins call ``_make_kernel(field_key, D, precision)`` (3 args), so their
     lru_cache key and kernel are unchanged.
     """
+    if tableau not in ("tsit5", "vern7"):
+        raise ValueError(
+            f"tableau must be 'tsit5' or 'vern7', got {tableau!r}")
     np_dtype, wp_scalar = _precision_types(precision)
     builder, reg_dim = _field_entry(field_key)
     if int(D) != int(reg_dim):
@@ -322,6 +352,36 @@ def _make_kernel(field_key, D, precision, vecp_P=None):
     param_dtype = wp_scalar if vecp_P is None else \
         wp.types.vector(length=max(int(vecp_P), 1), dtype=wp_scalar)
 
+    if tableau == "vern7":
+        return _make_vern7_kernel(field_func, vecD, int(D), param_dtype, wp_scalar,
+                                  np_dtype)
+
+    @wp.func
+    def _tsit5_restep(t: wp_scalar, y: vecD, h: wp_scalar,
+                      p: param_dtype, k1: vecD) -> vecD:
+        # Dense output: one Tsit5 step of size h from the left node (t, y), reusing the
+        # FSAL seed k1 = field_func(t, y, p) already in a register. Duplicate of the stage
+        # block at lines 391-406 minus k7/e (only y5 is needed); the mesh-point parity test
+        # catches drift between this copy and the main step. A save exactly at a mesh node
+        # passes h == the accepted step and recomputes y5 with identical arithmetic, so it is
+        # bit-identical to the step's y5.
+        k2 = field_func(t + wp_scalar(_C2) * h,
+                        y + h * (wp_scalar(_A21) * k1), p)
+        k3 = field_func(t + wp_scalar(_C3) * h,
+                        y + h * (wp_scalar(_A31) * k1 + wp_scalar(_A32) * k2), p)
+        k4 = field_func(t + wp_scalar(_C4) * h,
+                        y + h * (wp_scalar(_A41) * k1 + wp_scalar(_A42) * k2
+                                 + wp_scalar(_A43) * k3), p)
+        k5 = field_func(t + wp_scalar(_C5) * h,
+                        y + h * (wp_scalar(_A51) * k1 + wp_scalar(_A52) * k2
+                                 + wp_scalar(_A53) * k3 + wp_scalar(_A54) * k4), p)
+        k6 = field_func(t + wp_scalar(_C6) * h,
+                        y + h * (wp_scalar(_A61) * k1 + wp_scalar(_A62) * k2
+                                 + wp_scalar(_A63) * k3 + wp_scalar(_A64) * k4
+                                 + wp_scalar(_A65) * k5), p)
+        return y + h * (wp_scalar(_B1) * k1 + wp_scalar(_B2) * k2 + wp_scalar(_B3) * k3
+                        + wp_scalar(_B4) * k4 + wp_scalar(_B5) * k5 + wp_scalar(_B6) * k6)
+
     @wp.kernel
     def _tsit5_adaptive_general(
         y0: wp.array(dtype=vecD),
@@ -329,11 +389,14 @@ def _make_kernel(field_key, D, precision, vecp_P=None):
         conf: wp.array(dtype=wp_scalar),     # [t0, t1, rtol, atol, dt0] — FFI-safe scalars
         max_steps: int,
         record: int,                         # 1 -> write accepted-dt sequence
+        n_save: int,                         # dense output: number of save times (0 -> off)
+        ts: wp.array(dtype=wp_scalar),       # [k] sorted save times, or dummy [1]
         y_out: wp.array(dtype=vecD),
         n_acc: wp.array(dtype=wp.int32),
         n_rej: wp.array(dtype=wp.int32),
         status: wp.array(dtype=wp.int32),
         dt_rec: wp.array2d(dtype=wp_scalar),  # [max_steps, n] when record==1 else [1,1]
+        ys: wp.array2d(dtype=vecD),           # [k, n] dense output when n_save>0 else [1,1]
     ):
         j = wp.tid()
         t = conf[0]
@@ -345,6 +408,11 @@ def _make_kernel(field_key, D, precision, vecp_P=None):
         p = params[j]
         acc = int(0)
         rej = int(0)
+        # Dense-output cursor: resolve every save time at or before t0 to y0 (dense.py's rule).
+        si = int(0)
+        while si < n_save and ts[si] <= t:
+            ys[si, j] = y
+            si = si + 1
         k1 = field_func(t, y, p)  # FSAL seed
         for _ in range(max_steps):
             if t >= t1:
@@ -379,6 +447,12 @@ def _make_kernel(field_key, D, precision, vecp_P=None):
                 ssum = ssum + comp * comp
             err = wp.sqrt(ssum / wp_scalar(D))
             if err <= wp_scalar(1.0):
+                # Dense output: drain every save time in (t, t+h] by re-stepping from the
+                # left node (t, y) with the same method (dense.py's bracket-and-re-step),
+                # BEFORE t and y advance. Reads only (t, y, k1); writes only ys.
+                while si < n_save and ts[si] <= t + h:
+                    ys[si, j] = _tsit5_restep(t, y, ts[si] - t, p, k1)
+                    si = si + 1
                 t = t + h
                 y = y5
                 k1 = k7  # FSAL: only on accept
@@ -390,6 +464,11 @@ def _make_kernel(field_key, D, precision, vecp_P=None):
             # I-controller update after BOTH accept and reject.
             fac = wp_scalar(0.9) * wp.pow(wp.max(err, wp_scalar(1e-10)), wp_scalar(-0.2))
             dt = h * wp.clamp(fac, wp_scalar(0.2), wp_scalar(5.0))
+        # Dense output: any save time at or past the final accumulated time resolves to the
+        # final state (dense.py's rule; ts[-1] == t1 gives ys[-1] == y_final bitwise).
+        while si < n_save:
+            ys[si, j] = y
+            si = si + 1
         y_out[j] = y
         n_acc[j] = acc
         n_rej[j] = rej
@@ -399,3 +478,214 @@ def _make_kernel(field_key, D, precision, vecp_P=None):
             status[j] = 1
 
     return _tsit5_adaptive_general, vecD, wp_scalar, np_dtype
+
+
+def _make_vern7_kernel(field_func, vecD, D, param_dtype, wp_scalar, np_dtype):
+    """The Verner 7(6) body of :func:`_make_kernel` (tableau=="vern7"); same signature and
+    return tuple as the Tsit5 body.
+
+    Ten explicit stages, no FSAL. The tableau (``VERN7_A/B/C/E`` from
+    ``gradsolve.solvers.vern7_step``, aliased ``_V7A/_V7B/_V7C/_V7E``) is read at
+    code-generation time through ``wp.static(...)`` so the coefficients are never retyped as
+    literals. Stage rows drop the terms whose coefficient is exactly 0.0
+    (``A[i][1]`` for i>=3, ``A[9][7]``, ``A[9][8]``; ``B[1]``, ``B[2]``, ``B[9]``; ``E[1]``,
+    ``E[2]``): omitting a ``0.0 * k`` term is bit-safe (``x + 0.0*k == x`` for finite ``k``).
+    ``k9`` enters the error vector only. Stage 0 is recomputed after every accept (``fsal=False``
+    in ``VERN7_METHOD``); on a rejection ``t, y, p`` are unchanged, so the retained ``k0`` is
+    bit-identical to the reference's recomputation. The I-controller exponent is ``-1/7``.
+    Everything else — the conf layout, the WRMS loop over D, the record write ``dt_rec[acc, j] =
+    h``, the status codes — matches the Tsit5 body. Parity with
+    ``method.record_adaptive(VERN7_METHOD, ...)`` on the accept/reject sequence is bit-exact;
+    value parity floors at the same ~1e-9 FMA contract the Tsit5 body documents."""
+
+    @wp.func
+    def _vern7_restep(t: wp_scalar, y: vecD, h: wp_scalar,
+                      p: param_dtype, k0: vecD) -> vecD:
+        # Dense output: one Verner 7 step of size h from the left node (t, y), reusing the
+        # recomputed stage 0 k0 = field_func(t, y, p) already in a register. Duplicate of the
+        # stage block below minus k9/e (k9 serves only the error estimate); returns y7. The
+        # mesh-point parity test catches drift; a save at a mesh node passes h == the step and
+        # is bit-identical to the step's y7.
+        k1 = field_func(t + wp_scalar(wp.static(_V7C[1])) * h,
+                        y + h * (wp_scalar(wp.static(_V7A[1][0])) * k0), p)
+        k2 = field_func(t + wp_scalar(wp.static(_V7C[2])) * h,
+                        y + h * (wp_scalar(wp.static(_V7A[2][0])) * k0
+                                 + wp_scalar(wp.static(_V7A[2][1])) * k1), p)
+        k3 = field_func(t + wp_scalar(wp.static(_V7C[3])) * h,
+                        y + h * (wp_scalar(wp.static(_V7A[3][0])) * k0
+                                 + wp_scalar(wp.static(_V7A[3][2])) * k2), p)
+        k4 = field_func(t + wp_scalar(wp.static(_V7C[4])) * h,
+                        y + h * (wp_scalar(wp.static(_V7A[4][0])) * k0
+                                 + wp_scalar(wp.static(_V7A[4][2])) * k2
+                                 + wp_scalar(wp.static(_V7A[4][3])) * k3), p)
+        k5 = field_func(t + wp_scalar(wp.static(_V7C[5])) * h,
+                        y + h * (wp_scalar(wp.static(_V7A[5][0])) * k0
+                                 + wp_scalar(wp.static(_V7A[5][2])) * k2
+                                 + wp_scalar(wp.static(_V7A[5][3])) * k3
+                                 + wp_scalar(wp.static(_V7A[5][4])) * k4), p)
+        k6 = field_func(t + wp_scalar(wp.static(_V7C[6])) * h,
+                        y + h * (wp_scalar(wp.static(_V7A[6][0])) * k0
+                                 + wp_scalar(wp.static(_V7A[6][2])) * k2
+                                 + wp_scalar(wp.static(_V7A[6][3])) * k3
+                                 + wp_scalar(wp.static(_V7A[6][4])) * k4
+                                 + wp_scalar(wp.static(_V7A[6][5])) * k5), p)
+        k7 = field_func(t + wp_scalar(wp.static(_V7C[7])) * h,
+                        y + h * (wp_scalar(wp.static(_V7A[7][0])) * k0
+                                 + wp_scalar(wp.static(_V7A[7][2])) * k2
+                                 + wp_scalar(wp.static(_V7A[7][3])) * k3
+                                 + wp_scalar(wp.static(_V7A[7][4])) * k4
+                                 + wp_scalar(wp.static(_V7A[7][5])) * k5
+                                 + wp_scalar(wp.static(_V7A[7][6])) * k6), p)
+        k8 = field_func(t + wp_scalar(wp.static(_V7C[8])) * h,
+                        y + h * (wp_scalar(wp.static(_V7A[8][0])) * k0
+                                 + wp_scalar(wp.static(_V7A[8][2])) * k2
+                                 + wp_scalar(wp.static(_V7A[8][3])) * k3
+                                 + wp_scalar(wp.static(_V7A[8][4])) * k4
+                                 + wp_scalar(wp.static(_V7A[8][5])) * k5
+                                 + wp_scalar(wp.static(_V7A[8][6])) * k6
+                                 + wp_scalar(wp.static(_V7A[8][7])) * k7), p)
+        return y + h * (wp_scalar(wp.static(_V7B[0])) * k0
+                        + wp_scalar(wp.static(_V7B[3])) * k3
+                        + wp_scalar(wp.static(_V7B[4])) * k4
+                        + wp_scalar(wp.static(_V7B[5])) * k5
+                        + wp_scalar(wp.static(_V7B[6])) * k6
+                        + wp_scalar(wp.static(_V7B[7])) * k7
+                        + wp_scalar(wp.static(_V7B[8])) * k8)
+
+    @wp.kernel
+    def _vern7_adaptive_general(
+        y0: wp.array(dtype=vecD),
+        params: wp.array(dtype=param_dtype),   # per-trajectory param p (scalar or vecP)
+        conf: wp.array(dtype=wp_scalar),     # [t0, t1, rtol, atol, dt0] — FFI-safe scalars
+        max_steps: int,
+        record: int,                         # 1 -> write accepted-dt sequence
+        n_save: int,                         # dense output: number of save times (0 -> off)
+        ts: wp.array(dtype=wp_scalar),       # [k] sorted save times, or dummy [1]
+        y_out: wp.array(dtype=vecD),
+        n_acc: wp.array(dtype=wp.int32),
+        n_rej: wp.array(dtype=wp.int32),
+        status: wp.array(dtype=wp.int32),
+        dt_rec: wp.array2d(dtype=wp_scalar),  # [max_steps, n] when record==1 else [1,1]
+        ys: wp.array2d(dtype=vecD),           # [k, n] dense output when n_save>0 else [1,1]
+    ):
+        j = wp.tid()
+        t = conf[0]
+        t1 = conf[1]
+        rtol = conf[2]
+        atol = conf[3]
+        dt = conf[4]
+        y = y0[j]
+        p = params[j]
+        acc = int(0)
+        rej = int(0)
+        # Dense-output cursor: resolve every save time at or before t0 to y0 (dense.py's rule).
+        si = int(0)
+        while si < n_save and ts[si] <= t:
+            ys[si, j] = y
+            si = si + 1
+        k0 = field_func(t, y, p)  # no FSAL: stage 0 recomputed after each accept
+        for _ in range(max_steps):
+            if t >= t1:
+                break
+            h = wp.min(dt, t1 - t)
+            k1 = field_func(t + wp_scalar(wp.static(_V7C[1])) * h,
+                            y + h * (wp_scalar(wp.static(_V7A[1][0])) * k0), p)
+            k2 = field_func(t + wp_scalar(wp.static(_V7C[2])) * h,
+                            y + h * (wp_scalar(wp.static(_V7A[2][0])) * k0
+                                     + wp_scalar(wp.static(_V7A[2][1])) * k1), p)
+            k3 = field_func(t + wp_scalar(wp.static(_V7C[3])) * h,
+                            y + h * (wp_scalar(wp.static(_V7A[3][0])) * k0
+                                     + wp_scalar(wp.static(_V7A[3][2])) * k2), p)
+            k4 = field_func(t + wp_scalar(wp.static(_V7C[4])) * h,
+                            y + h * (wp_scalar(wp.static(_V7A[4][0])) * k0
+                                     + wp_scalar(wp.static(_V7A[4][2])) * k2
+                                     + wp_scalar(wp.static(_V7A[4][3])) * k3), p)
+            k5 = field_func(t + wp_scalar(wp.static(_V7C[5])) * h,
+                            y + h * (wp_scalar(wp.static(_V7A[5][0])) * k0
+                                     + wp_scalar(wp.static(_V7A[5][2])) * k2
+                                     + wp_scalar(wp.static(_V7A[5][3])) * k3
+                                     + wp_scalar(wp.static(_V7A[5][4])) * k4), p)
+            k6 = field_func(t + wp_scalar(wp.static(_V7C[6])) * h,
+                            y + h * (wp_scalar(wp.static(_V7A[6][0])) * k0
+                                     + wp_scalar(wp.static(_V7A[6][2])) * k2
+                                     + wp_scalar(wp.static(_V7A[6][3])) * k3
+                                     + wp_scalar(wp.static(_V7A[6][4])) * k4
+                                     + wp_scalar(wp.static(_V7A[6][5])) * k5), p)
+            k7 = field_func(t + wp_scalar(wp.static(_V7C[7])) * h,
+                            y + h * (wp_scalar(wp.static(_V7A[7][0])) * k0
+                                     + wp_scalar(wp.static(_V7A[7][2])) * k2
+                                     + wp_scalar(wp.static(_V7A[7][3])) * k3
+                                     + wp_scalar(wp.static(_V7A[7][4])) * k4
+                                     + wp_scalar(wp.static(_V7A[7][5])) * k5
+                                     + wp_scalar(wp.static(_V7A[7][6])) * k6), p)
+            k8 = field_func(t + wp_scalar(wp.static(_V7C[8])) * h,
+                            y + h * (wp_scalar(wp.static(_V7A[8][0])) * k0
+                                     + wp_scalar(wp.static(_V7A[8][2])) * k2
+                                     + wp_scalar(wp.static(_V7A[8][3])) * k3
+                                     + wp_scalar(wp.static(_V7A[8][4])) * k4
+                                     + wp_scalar(wp.static(_V7A[8][5])) * k5
+                                     + wp_scalar(wp.static(_V7A[8][6])) * k6
+                                     + wp_scalar(wp.static(_V7A[8][7])) * k7), p)
+            k9 = field_func(t + wp_scalar(wp.static(_V7C[9])) * h,
+                            y + h * (wp_scalar(wp.static(_V7A[9][0])) * k0
+                                     + wp_scalar(wp.static(_V7A[9][2])) * k2
+                                     + wp_scalar(wp.static(_V7A[9][3])) * k3
+                                     + wp_scalar(wp.static(_V7A[9][4])) * k4
+                                     + wp_scalar(wp.static(_V7A[9][5])) * k5
+                                     + wp_scalar(wp.static(_V7A[9][6])) * k6), p)
+            y7 = y + h * (wp_scalar(wp.static(_V7B[0])) * k0
+                          + wp_scalar(wp.static(_V7B[3])) * k3
+                          + wp_scalar(wp.static(_V7B[4])) * k4
+                          + wp_scalar(wp.static(_V7B[5])) * k5
+                          + wp_scalar(wp.static(_V7B[6])) * k6
+                          + wp_scalar(wp.static(_V7B[7])) * k7
+                          + wp_scalar(wp.static(_V7B[8])) * k8)
+            e = h * (wp_scalar(wp.static(_V7E[0])) * k0
+                     + wp_scalar(wp.static(_V7E[3])) * k3
+                     + wp_scalar(wp.static(_V7E[4])) * k4
+                     + wp_scalar(wp.static(_V7E[5])) * k5
+                     + wp_scalar(wp.static(_V7E[6])) * k6
+                     + wp_scalar(wp.static(_V7E[7])) * k7
+                     + wp_scalar(wp.static(_V7E[8])) * k8
+                     + wp_scalar(wp.static(_V7E[9])) * k9)
+            # WRMS error: sum_i (e_i / sc_i)^2 then /D and sqrt — same association as
+            # the oracle's np.mean((e/sc)**2). sc_i = atol + rtol*max(|y_i|, |y7_i|).
+            ssum = wp_scalar(0.0)
+            for i in range(D):
+                sc = atol + rtol * wp.max(wp.abs(y[i]), wp.abs(y7[i]))
+                comp = e[i] / sc
+                ssum = ssum + comp * comp
+            err = wp.sqrt(ssum / wp_scalar(D))
+            if err <= wp_scalar(1.0):
+                # Dense output: drain every save time in (t, t+h] by re-stepping from the
+                # left node (t, y) with the same method, BEFORE t and y advance. Reads only
+                # (t, y, k0); writes only ys.
+                while si < n_save and ts[si] <= t + h:
+                    ys[si, j] = _vern7_restep(t, y, ts[si] - t, p, k0)
+                    si = si + 1
+                t = t + h
+                y = y7
+                k0 = field_func(t, y, p)  # no FSAL: fresh stage 0 after every accept
+                if record == 1:
+                    dt_rec[acc, j] = h  # [step, traj] -> coalesced across threads
+                acc = acc + 1
+            else:
+                rej = rej + 1
+            # I-controller update after BOTH accept and reject; exponent -1/(error_order+1).
+            fac = wp_scalar(0.9) * wp.pow(wp.max(err, wp_scalar(1e-10)),
+                                          wp_scalar(-1.0 / 7.0))
+            dt = h * wp.clamp(fac, wp_scalar(0.2), wp_scalar(5.0))
+        # Dense output: any save time at or past the final accumulated time resolves to the
+        # final state (dense.py's rule; ts[-1] == t1 gives ys[-1] == y_final bitwise).
+        while si < n_save:
+            ys[si, j] = y
+            si = si + 1
+        y_out[j] = y
+        n_acc[j] = acc
+        n_rej[j] = rej
+        if t >= t1:
+            status[j] = 0
+        else:
+            status[j] = 1
+
+    return _vern7_adaptive_general, vecD, wp_scalar, np_dtype

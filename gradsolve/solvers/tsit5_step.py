@@ -21,7 +21,7 @@ from __future__ import annotations
 
 # --- adaptive I-controller constants (Hairer-Norsett-Wanner II.4) ---
 # Properties of the adaptive-Tsit5 method family. The Warp kernel
-# (gradsolve/warp/warp_ode.py, parity-gated literals) and the ``tsit5_adaptive``
+# (gradsolve/warp/warp_ode.py, literals checked for parity) and the ``tsit5_adaptive``
 # reference loop (gradsolve/solvers/tsit5_replay.py) MUST match these.
 SAFETY, ERR_FLOOR, FAC_MIN, FAC_MAX, ORDER_EXP = 0.9, 1e-10, 0.2, 5.0, -0.2
 

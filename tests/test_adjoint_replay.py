@@ -237,8 +237,10 @@ def test_robertsonish_warp_forward_matches_numpy_oracle():
     n = y0.shape[0]
     dt0 = (prob.t1 - prob.t0) / 100.0
 
+    # dt0=dt0 keeps the span/100 mesh so the oracle comparison (run at dt0=span/100 below)
+    # stays step-for-step; record_rosenbrock now defaults to the per-trajectory estimate.
     y_warp, n_acc, _dts_padded = warp_replay.record_rosenbrock(
-        prob, y0, params, rtol=RTOL, atol=ATOL, max_steps=50000, device=DEVICE)
+        prob, y0, params, rtol=RTOL, atol=ATOL, dt0=dt0, max_steps=50000, device=DEVICE)
 
     for j in range(n):
         p = params[j]

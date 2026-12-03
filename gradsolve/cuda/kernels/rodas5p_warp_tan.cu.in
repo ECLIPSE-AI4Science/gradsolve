@@ -1,0 +1,508 @@
+// ======================== warp layout: forward sensitivities (tangents=NT, opt-in) ========================
+// Replaces the forward warp block's stepper, solve core, kernel and launch setup in a tangent build; the
+// primal attempt (gsw_attempt) is the forward one. One warp per trajectory carries the primal once and all
+// GS_NT directions (the tangent builds step on the primal error only, so every direction has the primal's
+// mesh). After an accepted step, before the commit, the warp takes the tangent of that step for every
+// direction with the step's stages u, LU factors v and unfactored M vm (still in shared memory):
+//     M ud_i = fd_i + sum_{j<i} (C_ij / h) ud_j + h d_i ftd - Md u_i,   Md = -Jd(t) on M's slots,
+//     Yd_i = yd + sum_{j<i} a_ij ud_j,   yd_next = yd + sum_i b_i ud_i,
+// as tangent_step does per direction. Lanes: Jd (and ftd) per direction (matvec: Jd at the GSW_NCT stage
+// times, one lane per (time, direction)); rows x directions for Yd_i, the rhs and yd_next; lanes 0..GS_NT-1
+// for the GS_NT solves (the emitted lu_solve) and, with GSW_MATVEC 0, field_dot; the floored residual test
+// row by row with one AND and one OR vote per direction. Saves: lanes over (save, direction) pairs, S from
+// direction 0 (as the per-thread kernel's emit_tan). GSW_MATVEC 0 is tangent_step's arithmetic term for term
+// (bitwise on the CPU); GSW_MATVEC 1 takes the stage field as J(t_i) Yd_i + Jd(t_i) Y_i (round-off).
+@GSWT_DEFINES@
+#ifdef __CUDA_ARCH__
+  #define GSW_RED_OR(acc, x) (acc) = __any_sync(0xffffffffu, (x) != 0)
+#else
+  #define GSW_RED_OR(acc, x) (acc) = (acc) | ((x) != 0)
+#endif
+
+// Component d of the dense vectors D_1..D_3 and Delta = sum_i b_i u_i (dense_coeffs_to's expressions) into o[0..3].
+HD inline void gswt_dense4(real (*u)[DIM], int d, real* REST o) {
+@GSWT_DENSE4@
+}
+
+// Row i of lu_residual_tan (same terms and order): 0 fail, 1 pass, 2 pass only through the floor.
+HD inline int gswt_rowres_tan(const real* REST m, const real* REST x, const real* REST b, int i, real tol) {
+  const int q0 = GSW_T(gsw_mptr, i), q1 = GSW_T(gsw_mptr, i + 1);
+  real r = b[i], a = fabs(b[i]), q = (real)0;
+  for (int k = q0; k < q1; ++k) {
+    const real mm = m[GSW_T(gsw_mslot, k)];
+    const real mx = mm * x[GSW_T(gsw_mcol, k)];
+    r = r - mx;
+    a = a + fabs(mx);
+    q = (k == q0) ? fabs(mm) : q + fabs(mm);
+  }
+  const bool pp = fabs(r) <= tol * a;
+  const bool pf = pp || fabs(r) <= tol * a + (real)GS_TAN_FLOOR * q;
+  return pf ? (pp ? 1 : 2) : 0;
+}
+
+// The tangent of the accepted step [t, t + h] along every direction (tangent_step's code per direction in
+// tcode[k]: 0 a solve failed the residual test, 2 one passed only through the floor, else 1). sh->yd[k] in: the
+// tangent at t, out: at t + h; with saves sh->ydn[k] := the tangent at t.
+HD inline void gswt_step(WarpShared* sh_arg, real t, real h, const real* REST p, const real* REST tab,
+                         int* REST tcode) {
+  WarpShared* REST sh = gsw_sh(sh_arg);
+  real (*u)[DIM] = sh->u;
+  const real* y = sh->y;
+  real* ya = sh->ya;
+  (void)ya;
+  bool tok[GS_NT], tfl[GS_NT];
+  for (int k = 0; k < GS_NT; ++k) { tok[k] = true; tfl[k] = false; }
+#if GSW_MATVEC
+  // T1: Jd at the distinct stage times, lane (time, direction); df/dt and its tangent on the top lanes
+  GSW_LANES
+    for (int q = lane; q < GSW_NCT * GS_NT; q += 32) {
+      const int k = q % GS_NT, c = q / GS_NT;
+      jac_slots_dot(gsw_stage_time(c, t, h), y, sh->yd[k], p, sh->pd[k], tab, sh->tabd[k], sh->Jd[c][k]);
+    }
+#if HAS_DFDT
+    if (lane >= 32 - GS_NT) {
+      const int k = lane - (32 - GS_NT);
+      dfdt_dot(t, y, sh->yd[k], p, sh->pd[k], tab, sh->tabd[k], sh->rhst[k], sh->ftd[k]);
+    }
+#endif
+  GSW_END
+#else
+  // T1: md = -Jd(t) over M's slots (zeroed, Jd's slots written, negated: tangent_step's order) and ftd
+  GSW_LANES
+    for (int k = 0; k < GS_NT; ++k)
+      for (int s = lane; s < NNZ_M; s += 32) sh->md[k][s] = (real)0;
+  GSW_END
+  GSW_LANES
+    if (lane < GS_NT) jac_slots_dot(t, y, sh->yd[lane], p, sh->pd[lane], tab, sh->tabd[lane], sh->md[lane]);
+#if HAS_DFDT
+    if (lane >= 32 - GS_NT) {
+      const int k = lane - (32 - GS_NT);
+      dfdt_dot(t, y, sh->yd[k], p, sh->pd[k], tab, sh->tabd[k], sh->rhst[k], sh->ftd[k]);
+    }
+#endif
+  GSW_END
+  GSW_LANES
+    for (int k = 0; k < GS_NT; ++k)
+      for (int s = lane; s < NNZ_M; s += 32) sh->md[k][s] = -sh->md[k][s];
+  GSW_END
+#endif
+@GSWT_STAGES@
+  for (int k = 0; k < GS_NT; ++k) tcode[k] = tok[k] ? (tfl[k] ? 2 : 1) : 0;
+}
+
+// The stepper over one trajectory with its tangents (every lane holds the same copy; vectors in sh).
+struct WarpTanStepper {
+  WarpShared* sh;
+  const real* p;
+  const real* tab;
+  real rtol, atol;
+  real tcur, hcur, hlast;
+  int tfail[GS_NT], tflo[GS_NT];
+#if GS_SAVES
+  const real* ts;
+  const real* srow;
+#if GS_LIVE
+  const int* live;
+#endif
+  GS_SREAL* S;
+  long long sn, col;
+  int nsave, ptr, pend0, pend1;
+  // S of save j at t0 (sources, direction 0's emit); one lane
+  HD void emit(int j, real tj, const real* ys) {
+    real out[NSRC];
+    sources(tj, ys, p, srow + (long long)j * NSROW, out);
+    for (int c = 0; c < NSRC; ++c) S[((long long)j * NSRC + c) * sn + col] = GS_SCAST(out[c]);
+  }
+  // S and every direction's dS of save j set to v (a dead save: 0; unreached: NaN); one lane
+  HD void emit_all(int j, real v) {
+    WarpShared* sh = gsw_sh(this->sh);
+    for (int c = 0; c < NSRC; ++c) S[((long long)j * NSRC + c) * sn + col] = (GS_SREAL)v;
+    for (int k = 0; k < GS_NT; ++k)
+      for (int c = 0; c < NSRC; ++c) sh->dS[k][((long long)j * NSRC + c) * sn + col] = (GSW_DSREAL)v;
+  }
+#endif
+  HD bool attempt(real t, real h, real* enorm) {
+    tcur = t; hcur = h;
+    const bool okA = gsw_attempt(sh, t, h, p, tab);
+    WarpShared* sh = gsw_sh(this->sh);
+    GSW_LANES
+      if (lane == 0) {
+        const real* y = sh->y;
+        const real* ynew = sh->ynew;
+        const real* err = sh->err;
+#if GS_CONTROLLER == 0
+        bool fin = okA;
+        for (int d = 0; d < DIM && fin; ++d) fin = isfinite(ynew[d]) && isfinite(err[d]);
+        sh->enorm = fin ? norm_gradsolve(y, ynew, err, rtol, atol) : (real)NAN;
+        sh->ok = fin ? 1 : 0;
+#else
+        sh->enorm = okA ? norm_gravitax(y, ynew, err, p, rtol, atol) : (real)INFINITY;
+        sh->ok = okA ? 1 : 0;
+#endif
+      }
+    GSW_END
+    *enorm = sh->enorm;
+    return sh->ok != 0;
+  }
+  // Accepted step [t, tn] taken with step h: its tangent, the saves it contains, then the commit.
+  HD void accept_tan(real t, real h, real tn) {
+    (void)tn;
+    WarpShared* sh = gsw_sh(this->sh);
+    int tcode[GS_NT];
+    gswt_step(sh, t, h, p, tab, tcode);
+    for (int k = 0; k < GS_NT; ++k) { if (tcode[k] == 0) ++tfail[k]; else if (tcode[k] == 2) ++tflo[k]; }
+#if GS_SAVES
+    if (pend0 < pend1 || (ptr < nsave && ts[ptr] <= tn)) {
+      // the primal dense vectors into Dp (u stays intact for the t1 term); each direction's in place over ud[k]
+      GSW_LANES
+        for (int q = lane; q < GSW_NUSED; q += 32) {
+          const int d = GSW_T(gsw_used, q);
+          real o[4];
+          gswt_dense4(sh->u, d, o);
+          for (int r = 0; r < 4; ++r) sh->Dp[r][d] = o[r];
+        }
+        for (int k = 0; k < GS_NT; ++k)
+          for (int q = lane; q < GSW_NUSED; q += 32) {
+            const int d = GSW_T(gsw_used, q);
+            real o[4];
+            gswt_dense4(sh->ud[k], d, o);
+            for (int r = 0; r < 4; ++r) sh->ud[k][r][d] = o[r];
+          }
+      GSW_END
+      // saves at t0 (S written before the solve): their tangents at theta = 0, lane per (save, direction)
+      const int np0 = (pend1 - pend0) * GS_NT;
+      for (int base = 0; base < np0; base += 32) {
+        GSW_LANES
+          const int q = base + lane;
+          if (q < np0) {
+            const int j = pend0 + q / GS_NT, k = q % GS_NT;
+#if GS_LIVE
+            if (live[j])
+#endif
+            {
+              real ysd[DIM], out[NSRC], outd[NSRC];
+              const real tjd = sh->tsd[k][(long long)j * GS_NT];
+              dense_point_tan(sh->y, sh->ynew, sh->Dp, sh->ydn[k], sh->yd[k], sh->ud[k], (real)0, tjd / h, ysd);
+              sources_dot(ts[j], tjd, sh->y, ysd, p, sh->pd[k], srow + (long long)j * NSROW,
+                          sh->srowd[k] + (long long)j * NSROW * GS_NT, out, outd);
+              for (int c = 0; c < NSRC; ++c) sh->dS[k][((long long)j * NSRC + c) * sn + col] = (GSW_DSREAL)outd[c];
+            }
+          }
+        GSW_END
+      }
+      pend0 = pend1;
+      int p1 = ptr;
+      while (p1 < nsave && ts[p1] <= tn) ++p1;
+      const int np = (p1 - ptr) * GS_NT;
+      for (int base = 0; base < np; base += 32) {
+        GSW_LANES
+          const int q = base + lane;
+          if (q < np) {
+            const int j = ptr + q / GS_NT, k = q % GS_NT;
+#if GS_LIVE
+            if (!live[j]) {             // dead: zeros for S (direction 0) and this direction's dS
+              if (k == 0)
+                for (int c = 0; c < NSRC; ++c) S[((long long)j * NSRC + c) * sn + col] = (GS_SREAL)0;
+              for (int c = 0; c < NSRC; ++c) sh->dS[k][((long long)j * NSRC + c) * sn + col] = (GSW_DSREAL)0;
+            } else
+#endif
+            {
+              const real th = (ts[j] - t) / h;
+              const real tjd = sh->tsd[k][(long long)j * GS_NT];
+              real ys[DIM], ysd[DIM], out[NSRC], outd[NSRC];
+              dense_point(sh->y, sh->ynew, sh->Dp, th, ys);
+              dense_point_tan(sh->y, sh->ynew, sh->Dp, sh->ydn[k], sh->yd[k], sh->ud[k], th, tjd / h, ysd);
+              sources_dot(ts[j], tjd, ys, ysd, p, sh->pd[k], srow + (long long)j * NSROW,
+                          sh->srowd[k] + (long long)j * NSROW * GS_NT, out, outd);
+              if (k == 0)
+                for (int c = 0; c < NSRC; ++c) S[((long long)j * NSRC + c) * sn + col] = GS_SCAST(out[c]);
+              for (int c = 0; c < NSRC; ++c) sh->dS[k][((long long)j * NSRC + c) * sn + col] = (GSW_DSREAL)outd[c];
+            }
+          }
+        GSW_END
+      }
+      ptr = p1;
+    }
+#endif
+    hlast = h;
+    GSW_LANES
+      for (int d = lane; d < DIM; d += 32) sh->y[d] = sh->ynew[d];
+    GSW_END
+  }
+#if GS_SAVES
+  HD void accept(real t, real h, real tn) { accept_tan(t, h, tn); }
+#else
+  HD void accept() { accept_tan(tcur, hcur, tcur + hcur); }
+#endif
+  HD void trace(int, real, real, real) {}
+};
+
+// One trajectory with its tangents (solve_one's statuses, save rules, t1 term and tangent statuses). y is read
+// from yin[d * yis] and written to yout[d * yos]; direction k's tangent from ydin[(k DIM + d) yds] to
+// ydout[(k DIM + d) yds]; on the host they may alias. The direction inputs (sh->pd, tabd, t1d and with saves
+// tsd, srowd, dS) are set by the caller.
+HD inline int gswt_solve_core(WarpShared* sh_arg, const real* yin, long long yis, real* yout, long long yos,
+                              const real* REST p, const real* REST tab, real t0, real t1, real dt0,
+                              real rtol, real atol, int max_steps, int* na, int* nr,
+#if GS_SAVES
+                              const SaveCtx* sv,
+#endif
+                              const real* ydin, real* ydout, long long yds, int* tst) {
+  WarpShared* sh = gsw_sh(sh_arg);
+  WarpTanStepper s;
+  s.sh = sh; s.p = p; s.tab = tab; s.rtol = rtol; s.atol = atol;
+  s.tcur = t0; s.hcur = (real)0; s.hlast = (real)0;
+  for (int k = 0; k < GS_NT; ++k) { s.tfail[k] = 0; s.tflo[k] = 0; }
+  GSW_LANES
+    for (int d = lane; d < DIM; d += 32) sh->y[d] = yin[(long long)d * yis];
+    for (int k = 0; k < GS_NT; ++k)
+      for (int d = lane; d < DIM; d += 32) sh->yd[k][d] = ydin[((long long)k * DIM + d) * yds];
+#if GSW_MATVEC
+    for (int c = 0; c < GSW_NCT; ++c)            // Jd's slots outside jac_slots_dot's writes stay zero
+      for (int k = 0; k < GS_NT; ++k)
+        for (int s2 = lane; s2 < NNZ_M; s2 += 32) sh->Jd[c][k][s2] = (real)0;
+#endif
+  GSW_END
+#if GS_SAVES
+  bool outside = false;
+  s.ts = sv->ts; s.srow = sv->srow; s.S = sv->S; s.sn = sv->sn; s.col = sv->col;
+  s.nsave = sv->nsave; s.ptr = 0;
+#if GS_LIVE
+  s.live = sv->live;
+#endif
+  {
+    int p0 = 0;
+    while (p0 < s.nsave && s.ts[p0] < t0) {
+#if GS_LIVE
+      if (s.live[p0]) outside = true;
+#else
+      outside = true;
+#endif
+      ++p0;
+    }
+    int p1 = p0;
+    while (p1 < s.nsave && s.ts[p1] == t0) ++p1;
+    GSW_LANES
+      if (lane == 0) {
+        for (int j = 0; j < p1; ++j) {
+#if GS_LIVE
+          if (!s.live[j]) { s.emit_all(j, (real)0); continue; }
+#endif
+          if (j < p0) s.emit_all(j, (real)NAN); else s.emit(j, t0, sh->y);
+        }
+      }
+    GSW_END
+    s.ptr = p1; s.pend0 = p0; s.pend1 = p1;
+  }
+#endif
+  int st = drive(s, t0, t1, dt0, max_steps, na, nr);
+  // t1 (the last save) moves with theta: direction k's tangent takes the last step's P'(1) t1dot / h,
+  // P'(1) = Delta - (D1 + D2 + D3) of that step (u is still its stages).
+  bool nostep[GS_NT], anyt1 = false;
+  for (int k = 0; k < GS_NT; ++k) {
+    nostep[k] = st == 0 && s.hlast == (real)0 && sh->t1d[k] != (real)0;
+    anyt1 = anyt1 || sh->t1d[k] != (real)0;
+  }
+  if (st == 0 && s.hlast > (real)0 && anyt1) {
+    GSW_LANES
+      for (int d = lane; d < DIM; d += 32) {
+        real o[4];
+        gswt_dense4(sh->u, d, o);
+        const real dpt = o[3] - (o[0] + o[1] + o[2]);   // P'(1), contracted
+        for (int k = 0; k < GS_NT; ++k)
+          if (sh->t1d[k] != (real)0) sh->yd[k][d] += dpt * (sh->t1d[k] / s.hlast);
+      }
+    GSW_END
+  }
+#if GS_SAVES
+  GSW_LANES
+    if (lane == 0) {
+      for (; s.pend0 < s.pend1; ++s.pend0) {   // no step was accepted: their tangent is unknown
+#if GS_LIVE
+        if (!s.live[s.pend0]) continue;
+#endif
+        for (int k = 0; k < GS_NT; ++k)
+          for (int c = 0; c < NSRC; ++c)
+            sh->dS[k][((long long)s.pend0 * NSRC + c) * s.sn + s.col] = (GSW_DSREAL)NAN;
+      }
+    }
+  GSW_END
+#endif
+  bool fin = true;
+  for (int d = 0; d < DIM; ++d) fin = fin && isfinite(sh->y[d]);
+  if (st == 0 && !fin) st = 3;
+  for (int k = 0; k < GS_NT; ++k) {
+    bool tfin = true;
+    for (int d = 0; d < DIM; ++d) tfin = tfin && isfinite(sh->yd[k][d]);
+    // 2 non-finite tangent, 3 zero steps with t1dot != 0, 1 a tangent residual failure, 4 floor only
+    tst[k] = !tfin ? 2 : (nostep[k] ? 3 : (s.tfail[k] > 0 ? 1 : (s.tflo[k] > 0 ? 4 : 0)));
+  }
+#if GS_SAVES
+  for (int j = s.ptr; j < s.nsave; ++j) {
+#if GS_LIVE
+    if (!s.live[j]) continue;
+#endif
+    if (s.ts[j] > t1) outside = true;
+  }
+  GSW_LANES
+    if (lane == 0) {
+      for (int j = s.ptr; j < s.nsave; ++j) {
+#if GS_LIVE
+        if (!s.live[j]) { s.emit_all(j, (real)0); continue; }
+#endif
+        s.emit_all(j, (real)NAN);
+      }
+    }
+  GSW_END
+  if (st == 0 && outside) st = 4;
+#endif
+  GSW_LANES
+    for (int d = lane; d < DIM; d += 32) yout[(long long)d * yos] = sh->y[d];
+    for (int k = 0; k < GS_NT; ++k)
+      for (int d = lane; d < DIM; d += 32) ydout[((long long)k * DIM + d) * yds] = sh->yd[k][d];
+  GSW_END
+  return st;
+}
+
+#ifndef __CUDACC__
+// Host emulation entry with the shared-primal solve_one's signature (the CPU loop calls it once per trajectory
+// with every direction: yd[k DIM + d], tc[k], tst[k]).
+inline int solve_one_warp(real* y, const real* p, const real* tab, real t0, real t1, real dt0, real rtol,
+                          real atol, int max_steps, int* na, int* nr,
+#if GS_SAVES
+                          const SaveCtx* sv,
+#endif
+                          real* yd, const TanCtx* tc, int* tst) {
+  static thread_local WarpShared shm;   // tens of KB: off the host stack
+  for (int k = 0; k < GS_NT; ++k) {
+    for (int c = 0; c < NPARAM; ++c) shm.pd[k][c] = tc[k].pd[c];
+    shm.tabd[k] = tc[k].tabd; shm.t1d[k] = tc[k].t1d;
+#if GS_SAVES
+    shm.tsd[k] = tc[k].tsd; shm.srowd[k] = tc[k].srowd; shm.dS[k] = tc[k].dS;
+#endif
+  }
+  return gswt_solve_core(&shm, y, 1, y, 1, p, tab, t0, t1, dt0, rtol, atol, max_steps, na, nr,
+#if GS_SAVES
+                         sv,
+#endif
+                         yd, yd, 1, tst);
+}
+#else
+#include <cstdio>
+// One warp per trajectory with all GS_NT directions: warp w of the grid integrates trajectory w (SoA I/O).
+extern "C" __global__ void rodas5p_warp_kernel(
+    const real* __restrict__ y0, const real* __restrict__ p, const real* __restrict__ t0,
+    const real* __restrict__ t1, const real* __restrict__ dt0, const real* __restrict__ rtol,
+    const real* __restrict__ atol, const real* __restrict__ tab, const int* __restrict__ group,
+#if GS_SAVES
+    const real* __restrict__ tsave, const real* __restrict__ srctab, GS_SREAL* __restrict__ S,
+    int nsave, const int* __restrict__ sdst, long long ssn, long long scs,
+#if GS_LIVE
+    const int* __restrict__ live,
+#endif
+#endif
+    real* __restrict__ yf, int* __restrict__ nacc, int* __restrict__ nrej,
+    int* __restrict__ status, GS_TAN_KPARAM int n, int max_steps) {
+  const long long tid = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (tid >= n) return;                         // the whole warp leaves together
+  WarpShared* sh = reinterpret_cast<WarpShared*>(gsw_smem) + (threadIdx.x >> 5);
+  real pl[NPARAM + 1];
+  for (int c = 0; c < NPARAM; ++c) pl[c] = p[(long long)c * n + tid];
+  const real* tb = (NTAB > 0) ? tab + (long long)group[tid] * (long long)NTAB : tab;
+  {
+    const int lane = (int)(threadIdx.x & 31u);
+    for (int q = lane; q < GS_NT * NPARAM; q += 32) {
+      const int k = q / NPARAM, c = q - k * NPARAM;
+      sh->pd[k][c] = dp[((long long)k * GS_PW + c) * n + tid];
+    }
+    if (lane < GS_NT) {
+      const int k = lane;
+      sh->tabd[k] = (NTAB > 0) ? dtab + (long long)group[tid] * (long long)NTAB * GS_NT + k : dtab;
+      sh->t1d[k] = dt1[(long long)k * n + tid];
+#if GS_SAVES
+      sh->tsd[k] = dtsave + (long long)group[tid] * nsave * GS_NT + k;
+      sh->srowd[k] = dsrctab + (long long)group[tid] * nsave * NSROW * GS_NT + k;
+      sh->dS[k] = dS + (long long)k * nsave * NSRC * n;
+#endif
+    }
+    __syncwarp();
+  }
+#if GS_SAVES
+  SaveCtx sv;
+  sv.ts = tsave + (long long)group[tid] * nsave;
+  sv.srow = srctab + (long long)group[tid] * nsave * NSROW;
+  sv.S = S; sv.sn = ssn; sv.col = (long long)(sdst ? sdst[tid] : tid) * scs; sv.nsave = nsave;
+#if GS_LIVE
+  sv.live = live + (long long)group[tid] * nsave;
+#endif
+#endif
+  int na = 0, nr = 0;
+  int tst[GS_NT];
+  const int st = gswt_solve_core(sh, y0 + tid, n, yf + tid, n, pl, tb, t0[tid], t1[tid], dt0[tid], rtol[tid],
+                                 atol[tid], max_steps, &na, &nr,
+#if GS_SAVES
+                                 &sv,
+#endif
+                                 dy0 + tid, dyf + tid, n, tst);
+  if ((threadIdx.x & 31u) == 0u) {
+    nacc[tid] = na; nrej[tid] = nr; status[tid] = st;
+    for (int k = 0; k < GS_NT; ++k) tstatus[(long long)k * n + tid] = tst[k];
+  }
+}
+// Launch geometry: block = whole warps (rounded down to a multiple of 32, at least 32), one WarpShared per warp in
+// dynamic shared memory, opted in above 48 KB on every launch (a few microseconds; the attribute is per device and
+// per loaded library). Internal linkage on purpose: a static local of an inline function is one object for every
+// library in the process (a GNU unique symbol), so a second build with the same WarpShared size skipped its own
+// opt-in and its launch failed with "invalid argument" (30 Nov, H200, the fmad=false builds after the fmad=true ones).
+// Returns nullptr, or why the launch cannot be made (the handler returns it; nothing is launched).
+static char gsw_why_buf[480];
+static const char* gsw_launch_setup(long long n, int* grid, int* bs, size_t* smem) {
+  int b = (*bs / 32) * 32;
+  if (b < 32) b = 32;
+  if (b > 1024) b = 1024;
+  const int wpb = b / 32;
+  *bs = b;
+  *grid = (int)((n + wpb - 1) / wpb);
+  *smem = (size_t)wpb * sizeof(WarpShared);
+  cudaFuncAttributes fa;
+  cudaError_t e = cudaFuncGetAttributes(&fa, rodas5p_warp_kernel);
+  if (e != cudaSuccess) {
+    snprintf(gsw_why_buf, sizeof(gsw_why_buf), "cudaFuncGetAttributes: %s", cudaGetErrorString(e));
+    (void)cudaGetLastError();
+    return gsw_why_buf;
+  }
+  if (b > fa.maxThreadsPerBlock) {
+    snprintf(gsw_why_buf, sizeof(gsw_why_buf), "block %d exceeds the warp kernel's maxThreadsPerBlock %d "
+             "(%d registers per thread)", b, fa.maxThreadsPerBlock, fa.numRegs);
+    return gsw_why_buf;
+  }
+  if (*smem > (size_t)48 * 1024) {
+    e = cudaFuncSetAttribute(rodas5p_warp_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)*smem);
+    if (e == cudaSuccess) e = cudaFuncGetAttributes(&fa, rodas5p_warp_kernel);
+    if (e != cudaSuccess || (size_t)fa.maxDynamicSharedSizeBytes < *smem) {
+      snprintf(gsw_why_buf, sizeof(gsw_why_buf), "shared-memory opt-in for block %d (%zu bytes = %d warps x %zu): %s, "
+               "kernel max dynamic shared memory now %d bytes", b, *smem, wpb, sizeof(WarpShared),
+               e != cudaSuccess ? cudaGetErrorString(e) : "accepted but not applied", (int)fa.maxDynamicSharedSizeBytes);
+      (void)cudaGetLastError();
+      return gsw_why_buf;
+    }
+  }
+  return nullptr;
+}
+// Why a launch failed: the error, the launch geometry and the kernel's and device's limits.
+static const char* gsw_launch_report(cudaError_t e0, int grid, int bs, size_t smem) {
+  cudaFuncAttributes fa;
+  const bool okf = cudaFuncGetAttributes(&fa, rodas5p_warp_kernel) == cudaSuccess;
+  int dev = -1, optin = -1;
+  if (cudaGetDevice(&dev) == cudaSuccess)
+    (void)cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+  (void)cudaGetLastError();
+  snprintf(gsw_why_buf, sizeof(gsw_why_buf), "%s (grid %d, block %d, dynamic shared memory %zu bytes = %d warps x %zu; "
+           "kernel: max dynamic shared %d bytes, %d registers, %zu bytes local per thread, max %d threads per block; "
+           "device %d per-block opt-in limit %d bytes)", cudaGetErrorString(e0), grid, bs, smem, bs / 32,
+           sizeof(WarpShared), okf ? (int)fa.maxDynamicSharedSizeBytes : -1, okf ? fa.numRegs : -1,
+           okf ? (size_t)fa.localSizeBytes : (size_t)0, okf ? fa.maxThreadsPerBlock : -1, dev, optin);
+  return gsw_why_buf;
+}
+#endif
+// ====================== end of the warp-cooperative layout ======================

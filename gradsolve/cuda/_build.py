@@ -147,3 +147,90 @@ def build_cuda_so_rosenbrock(field_key: str, D: int, precision: str = "float64",
     ``lru_cache``d (A is an unhashable ndarray); the source-hash disk cache dedupes."""
     src = emit_cu_rosenbrock(field_key, int(D), precision, A)
     return _compile_cuda(src, f"rosen_{field_key}_{D}_{precision}", sm)
+
+
+# ---------------------------------------------------------------------------------------
+# cuda_rodas5p (per-thread sparse Rodas5P from a JAX RHS). The caller passes the generated
+# source; the cache key is the source text plus the full compiler command, so a
+# change of controller, norm, guard, constants or flags can never reuse a stale library.
+# ---------------------------------------------------------------------------------------
+
+@functools.lru_cache(maxsize=None)
+def _host_is_gcc(cc: str) -> bool:
+    """True when the host C++ compiler is GCC (it predefines __GNUC__ and not __clang__)."""
+    try:
+        r = subprocess.run([cc, "-dM", "-E", "-x", "c++", os.devnull], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "#define __GNUC__ " in r.stdout and "__clang__" not in r.stdout
+
+
+def _rodas5p_cpu_cmd(cc: str, inc: str, extra_flags=()) -> list:
+    """Host compile command (output and input paths appended by the caller).
+
+    Under GCC the command adds ``-fno-gnu-unique``. GCC gives a static local of an inline function the GNU-unique
+    binding, which merges it across every library loaded in the process, whatever the dlopen flags. The host
+    emulation of a warp-layout build keeps its work area in such a static (``thread_local``); two warp builds of the
+    same precision but different work-area sizes then shared the first one's block, the larger one wrote past it,
+    and the process aborted at exit ("free(): invalid pointer"). Clang does not take the flag, and its command is
+    unchanged."""
+    gu = ("-fno-gnu-unique",) if _host_is_gcc(cc) else ()
+    return [cc, "-O2", "-ffp-contract=off", "-std=c++17", "-fPIC", "-shared", *gu,
+            "-DGRADSOLVE_FFI", "-Wno-unknown-pragmas", f"-I{inc}", *extra_flags]
+
+
+def _rodas5p_cuda_cmd(inc: str, sm: str, extra_flags=(), fmad: bool = True) -> list:
+    """nvcc command, the flags of ``_compile_cuda`` (incl. ``-Xptxas -v``). ``fmad=False``
+    compiles with ``--fmad=false`` (nvcc contracts no multiply-add into an FMA), the reference
+    setting for comparing step counts of the latency-mode kernel."""
+    return ["nvcc", "-O3", "--shared", "-Xcompiler", "-fPIC", "-std=c++17",
+            "-DGRADSOLVE_FFI", "--fmad=true" if fmad else "--fmad=false", "-Xptxas", "-v",
+            "-gencode", f"arch=compute_{sm},code=sm_{sm}", f"-I{inc}", *extra_flags]
+
+
+def compile_rodas5p(src: str, tag: str, device: str = "cpu", sm: str | None = None,
+                    extra_flags=(), fmad: bool = True) -> dict:
+    """Compile a generated cuda_rodas5p source into a shared library (cached on disk).
+
+    Returns ``dict(so=path, cmd=[...], compile_s=float or None (None on a cache hit),
+    log=compiler stdout+stderr, cached=bool)``. ``device="cpu"`` uses the host C++ compiler
+    with ``-ffp-contract=off`` (no nvcc); ``device="cuda"`` uses nvcc for ``sm`` (default
+    :func:`default_sm`) and keeps the ``-Xptxas -v`` register/spill report in ``log``.
+    ``fmad`` (CUDA only) selects ``--fmad=true`` (default) or ``--fmad=false``; the host build
+    already compiles with ``-ffp-contract=off``, so it is contraction-free in both settings and
+    its command does not change.
+    """
+    import time
+    inc = jax.ffi.include_dir()
+    d = _cache_dir()
+    if device == "cpu":
+        cc = shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")
+        if cc is None:
+            raise RuntimeError("no host C++ compiler (c++/clang++/g++)")
+        cmd = _rodas5p_cpu_cmd(cc, inc, tuple(extra_flags))
+        ext = "cpp"
+    else:
+        _check_cuda_jax_match()
+        sm = sm or default_sm()
+        cmd = _rodas5p_cuda_cmd(inc, sm, tuple(extra_flags), fmad=bool(fmad))
+        ext = "cu"
+    key = hashlib.sha1((src + "\0" + " ".join(cmd)).encode()).hexdigest()[:16]
+    srcf = d / f"r5p_{tag}_{device}_{key}.{ext}"
+    so = d / f"lib_r5p_{tag}_{device}_{key}.so"
+    logf = d / f"lib_r5p_{tag}_{device}_{key}.buildlog"
+    if so.exists():
+        log = logf.read_text() if logf.exists() else ""
+        return dict(so=str(so), cmd=cmd, compile_s=None, log=log, cached=True)
+    srcf.write_text(src)
+    full = cmd + (["-x", "c++"] if device == "cpu" else []) + [str(srcf), "-o", str(so) + ".tmp"]
+    t0 = time.perf_counter()
+    proc = subprocess.run(full, capture_output=True, text=True)
+    dt = time.perf_counter() - t0
+    log = proc.stdout + proc.stderr
+    logf.write_text(f"# {' '.join(full)}\n# compile_s {dt:.3f}\n{log}")
+    if proc.returncode != 0:
+        raise RuntimeError(f"cuda_rodas5p {device} compile failed ({srcf}):\n{log[-4000:]}")
+    os.replace(str(so) + ".tmp", so)
+    if device != "cpu":
+        print(f"[nvcc -Xptxas -v] r5p_{tag} (sm_{sm}, {dt:.1f} s):\n{proc.stderr}", flush=True)
+    return dict(so=str(so), cmd=cmd, compile_s=dt, log=log, cached=False)

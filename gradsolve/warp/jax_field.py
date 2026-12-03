@@ -459,20 +459,15 @@ def jaxpr_to_warp_jacobian(f_jax, dim, n_params, *, wp_scalar):
     those are constant and fold away in the translator, so the emitted kernel contains
     only the field's own arithmetic (no bool/int ops Warp cannot type).
 
-    Param convention (stiff): the kernel hands a length-``dim`` ``vecD`` param, so the
-    generated ``jac`` takes ``p: vecD`` and reads ``p[0..n_params-1]``; ``n_params`` must
-    be ``<= dim`` (``UnsupportedRHS`` otherwise). ``matDD =
-    wp.types.matrix(shape=(dim, dim), dtype=wp_scalar)``. The fourth return value is the
-    param vector type (``vecD`` here) for signature uniformity with ``jaxpr_to_warp_field``.
+    Param convention (stiff): the kernel hands the field its own length-``max(n_params, 1)``
+    ``vecP`` param, so the generated ``jac`` takes ``p: vecP`` and reads ``p[0..n_params-1]``.
+    There is no ordering constraint between ``n_params`` and ``dim`` — a field may have more
+    parameters than state variables. ``matDD = wp.types.matrix(shape=(dim, dim),
+    dtype=wp_scalar)``. The fourth return value is the param vector type (``vecP``) for
+    signature uniformity with ``jaxpr_to_warp_field``.
     """
     if wp_scalar not in _PRECISION_SCALARS:
         raise ValueError(f"wp_scalar must be one of {_PRECISION_SCALARS}, got {wp_scalar!r}")
-    if int(n_params) > int(dim):
-        raise UnsupportedRHS(
-            "jacobian",
-            f"stiff generated field needs n_params <= dim; got n_params={n_params}, "
-            f"dim={dim} (the stiff kernel hands a length-dim vecD param)",
-        )
     key = _cache_key(f_jax, dim, n_params, wp_scalar)
     cached = _JAC_CACHE.get(key)
     if cached is not None:
@@ -481,6 +476,7 @@ def jaxpr_to_warp_jacobian(f_jax, dim, n_params, *, wp_scalar):
     D = int(dim)
     vecD = wp.types.vector(length=D, dtype=wp_scalar)
     matDD = wp.types.matrix(shape=(D, D), dtype=wp_scalar)
+    vecP = wp.types.vector(length=max(int(n_params), 1), dtype=wp_scalar)
 
     jacfun = jax.jacfwd(f_jax, argnums=1)
     closed = jax.make_jaxpr(jacfun)(0.0, jnp.zeros(D), jnp.zeros(int(n_params)))
@@ -506,9 +502,9 @@ def jaxpr_to_warp_jacobian(f_jax, dim, n_params, *, wp_scalar):
         for j in range(D):
             body.append(f"J[{i}, {j}] = {emitter._src(out_comps[i * D + j])}")
 
-    namespace = {"wp": wp, "wp_scalar": wp_scalar, "vecD": vecD, "matDD": matDD}
-    jac = _emit_func("jac", body, "J", "t: wp_scalar, y: vecD, p: vecD", namespace)
-    result = (jac, vecD, matDD, vecD)
+    namespace = {"wp": wp, "wp_scalar": wp_scalar, "vecD": vecD, "matDD": matDD, "vecP": vecP}
+    jac = _emit_func("jac", body, "J", "t: wp_scalar, y: vecD, p: vecP", namespace)
+    result = (jac, vecD, matDD, vecP)
     _JAC_CACHE[key] = result
     return result
 
@@ -527,10 +523,11 @@ def register_jax_field(name, f_jax, dim, n_params, *, stiff=False):
 
     Stiff (``stiff=True``): builds the field AND the analytic Jacobian
     (:func:`jaxpr_to_warp_jacobian`) and registers the pair into
-    ``warp_rosenbrock``'s registry. The stiff kernel hands a length-``dim`` ``vecD``
-    param, so the generated field is emitted with ``p: vecD`` (``n_params`` passed to the
-    field translator as ``dim``) and indexes the leading ``n_params`` entries; requires
-    ``n_params <= dim`` (raised by the Jacobian translator otherwise).
+    ``warp_rosenbrock``'s registry with the field's ``n_params``. The stiff kernel now
+    hands the field its own length-``n_params`` ``vecP`` param (as the explicit kernel
+    already does), so the generated field and Jacobian are both emitted with ``p: vecP``
+    and a field may have more parameters than state variables (no ``n_params <= dim``
+    limit). The launchers require the caller's batch to be exactly ``(n, n_params)``.
 
     The translation runs lazily at kernel-factory time (inside the ``builder`` closure),
     so registration itself does no codegen — the field compiles when the fused kernel is
@@ -543,16 +540,16 @@ def register_jax_field(name, f_jax, dim, n_params, *, stiff=False):
         from gradsolve.warp import warp_rosenbrock
 
         def builder(wp_scalar):
-            # p: vecD (length dim) — pass n_params=dim to the field translator so its
-            # vecP is the length-dim vector the stiff kernel's param array uses. f_jax
-            # reads only p[0..n_params-1] (n_params <= dim), so the extra slots are unused.
+            # p: vecP (length max(n_params, 1)) — the field and the Jacobian are traced
+            # with the field's own n_params, matching the vecP param array the stiff
+            # launchers now build. f_jax may unpack the full length-n_params p.
             field, vecD, _vecP = jaxpr_to_warp_field(
-                f_jax, dim, dim, wp_scalar=wp_scalar)
+                f_jax, dim, n_params, wp_scalar=wp_scalar)
             jac, _vecDj, matDD, _vecPj = jaxpr_to_warp_jacobian(
                 f_jax, dim, n_params, wp_scalar=wp_scalar)
             return field, jac, vecD, matDD
 
-        warp_rosenbrock.register_field(name, builder, dim)
+        warp_rosenbrock.register_field(name, builder, dim, n_params=n_params)
     else:
         from gradsolve.warp import _warp_kernel
 

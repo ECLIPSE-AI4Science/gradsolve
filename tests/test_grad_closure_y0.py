@@ -11,7 +11,7 @@ Covers the ``wrt=`` gradient API:
   * ``fused_rosenbrock_backward`` stays params-only: any ``wrt`` involving y0 reroutes to
     the stiff replay loudly (``route.reason == "y0-unsupported"``), never silently.
 
-FD gates:
+FD checks:
 
   * scan/replay rows — central differences on the same frozen mesh. The closures returned
     for these lanes replay a mesh recorded once at closure-build time, so calling
@@ -20,7 +20,7 @@ FD gates:
   * the diffrax row — has no frozen mesh by construction: diffrax's closure re-runs its
     adaptive step-size controller on every call, so each FD perturbation is an adaptive
     re-solve with its own step sequence, not a replay of one mesh. That semantic
-    difference is why its gate is rel-L2 <= 1e-4, two orders looser than the replay rows
+    difference is why its threshold is rel-L2 <= 1e-4, two orders looser than the replay rows
     (see ``test_diffrax_y0_grad_matches_adaptive_resolve_fd``).
 
 Warp rows: the registered-field lanes (``warp_replay`` nonstiff/stiff) are skipped — never
@@ -108,6 +108,25 @@ class Robertson:
         ])
 
 
+class WideStiff:
+    """Registered stiff field with n_params (5) > dim (2) — the L4 case. A stiff 2x2 linear
+    system whose rate constants span 1e-2..1e3, so a parameter column beyond dim carries a
+    real gradient. y0' = -(p0+p1)*y0 + p2*y1 ; y1' = p3*y0 - p4*y1."""
+
+    name = "wide_stiff_grad"
+    dim = 2
+    t0 = 0.0
+    t1 = 1.0
+    is_stiff = True
+
+    def f_jax(self, t, y, params):
+        p0, p1, p2, p3, p4 = (params[0], params[1], params[2], params[3], params[4])
+        return jnp.array([
+            -(p0 + p1) * y[0] + p2 * y[1],
+            p3 * y[0] - p4 * y[1],
+        ])
+
+
 K = 0.5
 Y0_VEC = np.array([1.0, 2.0])
 
@@ -172,7 +191,7 @@ def _fd_grad(closure, x: np.ndarray) -> np.ndarray:
 
 
 def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
-    """||a - b|| / ||b||. A zero reference gives inf/nan, which fails the gate — that is
+    """||a - b|| / ||b||. A zero reference gives inf/nan, which fails the assertion — that is
     intended: an all-zero FD gradient means the closure ignored the input it claims to
     differentiate, not that it agrees perfectly."""
     return float(np.linalg.norm(a - b) / np.linalg.norm(b))
@@ -347,7 +366,7 @@ def test_diffrax_y0_grad_matches_adaptive_resolve_fd():
     frozen mesh by construction — its closure re-runs the adaptive step-size controller on
     every call, so each FD perturbation below is an adaptive re-solve with its own step
     sequence rather than a replay of one recorded mesh. The controller's discrete step
-    choices shift with y0, so the FD quotient carries that extra noise; the gate is
+    choices shift with y0, so the FD quotient carries that extra noise; the threshold is
     therefore 1e-4, not the replay rows' 1e-6."""
     problem = LinearDecay(stiff=False)
     y0, params = _decay_batch()
@@ -397,6 +416,34 @@ def test_fused_backward_genuine_lane_is_reached_and_route_stamped_for_params():
     assert closure.route.actual == "fused_rosenbrock_backward"
     assert closure.route.reason is None
     assert np.all(np.isfinite(np.asarray(closure(jnp.asarray(params)))))
+
+
+@requires_warp_stiff
+def test_fused_backward_wide_stiff_param_col_beyond_dim_matches_fd():
+    """L4: a generated stiff field with n_params (5) > dim (2). The fused wp.Tape backward
+    returns a real gradient for a parameter column beyond dim (previously columns >= dim
+    were dropped and returned zero), matching a central difference; the JAX replay lane
+    agrees, so the two lanes give the same wide-parameter gradient."""
+    problem = WideStiff()
+    gradsolve.register_jax_field(problem.name, problem.f_jax, dim=2, n_params=5, stiff=True)
+    n = 4
+    rng = np.random.default_rng(0)
+    y0 = rng.uniform(0.5, 1.5, size=(n, 2))
+    # p0+p1 = 1000 makes y0 the fast (stiff) mode; p4 = 1 governs the slow y1 mode, which
+    # survives to t1=1 (~e^-1), so d(sum y_final**2)/d(p4) is O(1), not a vanishing decay.
+    params = np.tile(np.array([500.0, 500.0, 1.0, 1.0, 1.0]), (n, 1))
+    col = 4  # a parameter column beyond dim=2
+
+    for engine in ("fused_rosenbrock_backward", "warp_rosenbrock"):
+        closure = gradsolve.grad_closure(
+            problem, y0, params, engine=engine, wrt="params", rtol=1e-12, atol=1e-14)
+        g_ad = np.asarray(jax.grad(_loss_of(closure))(jnp.asarray(params)))
+        assert g_ad.shape == params.shape, (engine, g_ad.shape)
+        g_fd = _fd_grad(closure, params)
+        # The column beyond dim must carry a real (nonzero) gradient, not a dropped zero.
+        assert abs(g_ad[0, col]) > 1e-6, (engine, g_ad[0, col])
+        rel = abs(g_ad[0, col] - g_fd[0, col]) / max(abs(g_fd[0, col]), 1e-30)
+        assert rel <= 1e-4, (engine, rel, g_ad[0, col], g_fd[0, col])
 
 
 def test_fused_backward_keeps_params_route_when_wrt_is_params():

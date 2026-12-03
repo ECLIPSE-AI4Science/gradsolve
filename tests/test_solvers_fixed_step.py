@@ -258,7 +258,7 @@ def test_imex_facade_supports_delegates_and_accepts_stiff_and_nonstiff():
     stiff = _LinearDecay(stiff=True)
     assert imex.supports(nonstiff) is True
     assert imex.supports(stiff) is True
-    # facade genuinely delegates, not hardcoded True -> same verdicts as the underlying
+    # facade genuinely delegates, not hardcoded True -> same answers as the underlying
     # module for both flag values.
     assert imex.supports(nonstiff) == fixed_step_imex.supports(nonstiff)
     assert imex.supports(stiff) == fixed_step_imex.supports(stiff)

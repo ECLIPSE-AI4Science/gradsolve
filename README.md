@@ -89,7 +89,7 @@ gradient = jax.grad(loss)(jnp.asarray(params))
 print(gradient.shape)                            # (16, 1): d loss / d rho, one gradient per trajectory
 ```
 
-Ten runnable tutorials live in [`examples/`](examples/), the last one on a GPU, and a guided
+Eleven runnable tutorials live in [`examples/`](examples/), one of them (`09`) on a GPU, and a guided
 notebook in [`examples/notebooks/getting_started.ipynb`](examples/notebooks/getting_started.ipynb).
 
 ## Documentation
@@ -134,6 +134,12 @@ The map is drawn from the routing table in the source (`gradsolve.dispatch.DECIS
 translates a JAX right-hand side (and its Jacobian, for stiff problems) into the same fused Warp
 field the built-in problems use, so a problem with that `name` routes to the fused engines.
 `examples/08_fused_kernel_from_jax.py` shows the whole flow.
+
+**Stiff ensembles from a JAX right-hand side, per trajectory.** `gradsolve.cuda.cuda_rodas5p` builds an
+adaptive Rodas5P kernel (CPU or CUDA) from a JAX `f_jax(t, y, p)`, with a sparse Jacobian and a static
+sparse LU, saves from dense output, and forward sensitivities along several directions computed inside the
+kernel. It has no reverse mode and is called directly, not routed. See [`docs/api.md`](docs/api.md) and
+`examples/10_stiff_rodas5p.py`.
 
 ## Performance
 
@@ -201,7 +207,7 @@ please also cite what that engine used:
 - **Rosenbrock23** (`warp_rosenbrock`, `cuda_rosenbrock23`, `fused_rosenbrock_backward`):
   Shampine, L. F. and Reichelt, M. W. (1997), *The MATLAB ODE Suite*, SIAM Journal on Scientific
   Computing 18, 1–22, doi:10.1137/S1064827594276424.
-- **Rodas5P** (`rodas5p_replay`): Steinebach, G. (2023), BIT Numerical Mathematics 63, 27,
+- **Rodas5P** (`rodas5p_replay`, `cuda_rodas5p`): Steinebach, G. (2023), BIT Numerical Mathematics 63, 27,
   doi:10.1007/s10543-023-00967-x.
 - **Kvaerno5** (inside the `diffrax` engine on stiff problems): Kværnø, A. (2004), BIT Numerical
   Mathematics 44, 489–502, doi:10.1023/B:BITN.0000046811.70614.38.

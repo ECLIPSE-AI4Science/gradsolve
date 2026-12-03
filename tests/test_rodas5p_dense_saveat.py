@@ -8,11 +8,11 @@ meshes; see ``dense.py``). Cubic Hermite is kept as a comparison arm that must f
 Scoring is relative and against the record tolerance, deliberately not against the endpoint
 error. This extension is order 4 on an order-5 step, so the interior/endpoint error ratio
 grows like 1/h on a correct implementation (it rises as rtol tightens from 1e-6 to 1e-10,
-tracking the shrinking maximum step). A constant-factor-of-endpoint gate would therefore fail
+tracking the shrinking maximum step). A constant-factor-of-endpoint criterion would therefore fail
 a correct method at tight tolerance. The tolerance the caller asked for is the contract that
 matters.
 
-Also gated here: agreement with the re-step path on an identical mesh, the terminal-save
+Also asserted here: agreement with the re-step path on an identical mesh, the terminal-save
 bitwise identity, the theta safe-denominator gradient (whose value is identical either way,
 so it needs its own test), and the host-side theta-in-[0,1] guard.
 
@@ -87,7 +87,7 @@ _FIELDS = {
 
 @functools.lru_cache(maxsize=None)
 def _mesh(field, rtol):
-    """Record the adaptive mesh once per (field, rtol) — several gates walk the same one."""
+    """Record the adaptive mesh once per (field, rtol) — several checks walk the same one."""
     f_jnp, _f_np, y0, p, (t0, t1) = _FIELDS[field]
     _yf, dts, n_acc, _rej = record_rodas5p(f_jnp, y0, p, t0, t1, rtol=rtol, atol=rtol * 1e-3)
     return dts[0][: int(n_acc[0])].copy()
@@ -119,7 +119,7 @@ def test_dense_interior_error_meets_the_record_tolerance_where_hermite_does_not(
     Scored relative and against the record tolerance, deliberately not against the endpoint
     error: this extension is order 4 on an order-5 step, so the interior/endpoint error ratio
     grows like 1/h on a correct implementation (it rises as rtol tightens from 1e-6 to 1e-10,
-    tracking the shrinking maximum step). A constant-factor-of-endpoint gate would therefore
+    tracking the shrinking maximum step). A constant-factor-of-endpoint criterion would therefore
     fail a correct method at tight tolerance. The tolerance the caller asked for is the
     contract that matters.
     """
@@ -157,7 +157,7 @@ def test_dense_interior_error_meets_the_record_tolerance_where_hermite_does_not(
     context = (f"{field} rtol={rtol:.0e} steps={len(steps)}: dense {worst_dense:.3e} "
                f"({rtol / worst_dense:.1f}x inside rtol), hermite {worst_hermite:.3e} "
                f"({worst_hermite / rtol:.1f}x outside), ratio {worst_hermite / worst_dense:.1f}x; "
-               f"interior/endpoint {worst_dense / worst_endpoint:.1f}x (reported, not gated)")
+               f"interior/endpoint {worst_dense / worst_endpoint:.1f}x (reported, not asserted)")
     assert worst_dense <= 1.0 * rtol, f"dense output MISSED the record tolerance -- {context}"
     assert worst_hermite > 5.0 * rtol, f"cubic Hermite unexpectedly PASSED -- {context}"
     assert worst_hermite / worst_dense > 50.0, f"margin over Hermite collapsed -- {context}"
@@ -170,7 +170,7 @@ def test_dense_saveat_agrees_with_the_restep_path_on_an_identical_mesh():
     """The trade-off, stated explicitly: the polynomial is less accurate than a genuine
     re-step (about 5e-10 against Radau here, versus the re-step's 2e-10), but it stays well
     inside the record tolerance and it removes the k extra solver steps. Observed
-    max|poly - restep| = 4.1e-10 on this configuration; gate 1e-8."""
+    max|poly - restep| = 4.1e-10 on this configuration; threshold 1e-8."""
     rtol = 1e-8
     steps = jnp.asarray(_mesh("nl_stiff", rtol))
     ts = jnp.asarray(np.linspace(0.0, 0.05, 11)[1:])
@@ -212,7 +212,7 @@ def test_dense_saveat_on_exact_mesh_nodes_reproduces_the_node_states():
     a discontinuity at node boundaries -- the property behind the 'bracket to the step
     ending at ts' rule.
 
-    Not bitwise, which is why the gate below is assert_allclose(atol=1e-14) and not
+    Not bitwise, which is why the assertion below is assert_allclose(atol=1e-14) and not
     array_equal: `b_i(1) == m_i` is bitwise, but the lane reaches theta by division,
     `(ts - t)/dt`, which rounds to 1 +/- 1-2 ulp at ~2/3 of interior nodes (measured max
     discrepancy 1.11e-16)."""
@@ -416,7 +416,7 @@ def test_validate_dense_thetas_exempts_times_at_or_before_t0():
 
 
 # =========================================================================================
-# Wired through the frozen-mesh kernel, with the moving-time gates.
+# Wired through the frozen-mesh kernel, with the moving-time checks.
 
 class _NLStiff:
     """The stiff Robertson field: dy/dt = [-p0*(y0 - y1**2), y0 - y1 - p1*y1**3]. The Jacobian depends on y and
@@ -519,7 +519,7 @@ def _ts_loss(dense):
     """Scalar loss over the dense saveat output as a function of the traced save times.
 
     The kernel factories close over ``saveat`` (unchanged, by design), so the moving-time
-    gates run against the lane itself -- which is the object whose theta the save time has to
+    checks run against the lane itself -- which is the object whose theta the save time has to
     stay live in, and the shape the engine mirrors.
     """
     steps = jnp.asarray(_kern_mesh()[None, :])
@@ -562,7 +562,7 @@ def test_moving_interior_save_fd(j):
     for fd in fds:
         assert np.allclose(ad, fd, rtol=1e-2, atol=1e-2 * abs(fd)), (
             f"d(loss)/d(ts[{j}]): AD {ad:.6e} vs FD {fd:.6e}")
-    assert abs(ad) > 1e-6, f"gradient is ~0 ({ad:.3e}); the gate would pass vacuously"
+    assert abs(ad) > 1e-6, f"gradient is ~0 ({ad:.3e}); the check would pass vacuously"
 
 
 def test_moving_terminal_save_fd():
@@ -572,7 +572,7 @@ def test_moving_terminal_save_fd():
     The terminal save is placed strictly inside the mesh on purpose. A save at or past the
     final accumulated node is value-pinned to y_fin by the terminal-save post-rule, so its derivative is
     legitimately zero -- that boundary is pinned by its own test below, not smuggled in here
-    where it would make this gate vacuous."""
+    where it would make this check vacuous."""
     loss = _ts_loss(dense=True)
     t_fin = float(np.sum(_kern_mesh()))
     ts0 = np.linspace(0.0, 0.05, 6)[1:]
@@ -595,11 +595,11 @@ def test_moving_terminal_save_fd():
         assert np.allclose(ad, fd, rtol=1e-2, atol=1e-2 * abs(fd)), (
             f"d(loss)/d(ts[-1]): AD {ad:.6e} vs FD {fd:.6e} -- the terminal-save gradient "
             "collapsed, which is exactly the terminal-save failure this test guards against")
-    assert abs(ad) > 1e-6, f"terminal gradient is ~0 ({ad:.3e}); gate would pass vacuously"
+    assert abs(ad) > 1e-6, f"terminal gradient is ~0 ({ad:.3e}); the check would pass vacuously"
 
 
 def test_save_at_or_past_t_fin_is_value_pinned_with_zero_derivative_by_design():
-    """The boundary the gate above deliberately avoids, pinned rather than left implicit.
+    """The boundary the check above deliberately avoids, pinned rather than left implicit.
     The terminal-save post-rule substitutes y_fin for ts >= t_fin, which is what makes ys[-1] == y_final
     bitwise -- and the price is that such a save has no derivative w.r.t. its own time. A
     caller differentiating w.r.t. a terminal save time must keep it strictly inside the mesh."""
@@ -623,8 +623,8 @@ def test_dense_vs_restep_moving_save_gradients_agree():
 
 def test_dense_kernel_reverse_matches_fd_params_y0_joint():
     """Reverse through the polynomial: jax.grad of a scalar loss over the dense saveat output,
-    against the frozen-mesh FD gate, wrt params, y0 and jointly, on the stiff Robertson field
-    whose Jacobian depends on both y and p. Same tolerances as the stiff Robertson frozen-mesh gate."""
+    against the frozen-mesh FD check, wrt params, y0 and jointly, on the stiff Robertson field
+    whose Jacobian depends on both y and p. Same tolerances as the stiff Robertson frozen-mesh check."""
     ts = np.linspace(0.0, 0.05, 6)[1:]
     kern = _dense_kernel(ts, dense=True)
     w = jnp.asarray(_W)

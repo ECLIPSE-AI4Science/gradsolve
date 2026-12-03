@@ -1,7 +1,7 @@
 """Vern7 single-step core (gradsolve/solvers/vern7_step.py).
 
 Implemented from Verner (2010): the "most efficient" RK7(6) pair, 10-stage main method (the
-lazy interpolant is out of scope — gradsolve keeps re-step saveat). Correctness gates:
+lazy interpolant is out of scope — gradsolve keeps re-step saveat). Correctness checks:
   1. node-consistency: every A-row sums to its c-node.
   2. local order 8: single-step error ~ dt**8 (log-log slope), on three linear systems whose
      exact flow is expm(A dt) y0.
@@ -75,7 +75,7 @@ def test_vern7_node_consistency():
 # error-coefficient magnitude, so no fixed grid lands all three on a slope-8 fit (the fast
 # eigenvalue of diag(-2,-5) is pre-asymptotic wherever it is also above roundoff -> slope ~6.8).
 # The order is instead verified exactly via the linear Runge-Kutta order conditions (roundoff-free, and a
-# stricter transcription gate than the slope), then confirm the actual step function reaches
+# stricter transcription check than the slope), then confirm the actual step function reaches
 # order ~8 on one well-conditioned trajectory. Independently, the recorder-vs-DOP853 parity
 # test in test_vern7_replay.py exercises full-trajectory order-8 accuracy.
 
@@ -104,7 +104,7 @@ def _order_residuals(weights):
 
 def test_vern7_propagated_weights_are_exact_order_seven():
     """Propagated b satisfies the order-7 linear conditions exactly (local error O(dt**8)) and
-    breaks at order 8 — the roundoff-free order-8 proof and the transcription gate."""
+    breaks at order 8 — the roundoff-free order-8 proof and the transcription check."""
     from gradsolve.solvers.vern7_step import VERN7_B
     res = _order_residuals(VERN7_B)
     for k in range(1, 8):                # matched through 1/7!

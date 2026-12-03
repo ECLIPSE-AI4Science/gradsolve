@@ -21,8 +21,11 @@ boundary.
 Mechanism (the closure factory): a Python factory
 ``_make_rosenbrock_kernel(field_key, D, precision)`` (``functools.lru_cache``) builds the
 ``@wp.kernel`` closing over (a) a field ``@wp.func``, (b) an ANALYTIC Jacobian
-``@wp.func`` returning the DxD ``matDD`` = ``wp.types.matrix(shape=(D, D))``, and (c) the
-fixed-length state type ``vecD`` = ``wp.types.vector(length=D)``. Warp bakes the
+``@wp.func`` returning the DxD ``matDD`` = ``wp.types.matrix(shape=(D, D))``, (c) the
+fixed-length state type ``vecD`` = ``wp.types.vector(length=D)``, and (d) the param
+vector type: ``vecD`` for the built-in (padded) fields, or a field's own length-``P``
+``vecP`` for a generated field registered with ``n_params`` (``param_type`` resolves it),
+which adds ``max(P, 1)`` scalars per thread on top of the two DxD matrices. Warp bakes the
 closed-over function references and the concrete D at codegen.
 
 W-solve: an in-kernel partial-pivot Gaussian-elimination solve over ``matDD`` with static
@@ -48,6 +51,21 @@ Registered fields: ``robertson`` (D=3, analytic J), ``hires`` (D=8, analytic J),
 Controller (order-2 propagated solution => error exponent -1/3, not Tsit5's -1/5):
   err = sqrt(mean_i (err_vec_i / (atol + rtol*max(|y_i|,|ynew_i|)))^2)
   accept iff err <= 1; dt <- h * clamp(0.9 * max(err,1e-10)**(-1/3), 0.2, 5.0)  (both branches)
+
+Non-finite trial: a non-finite error estimate or ynew is counted as a rejection and the step
+is shrunk by the minimum factor (dt <- h*FAC_MIN) with NO controller update, matching the
+device JAX recorder (record_jax.py) — the released kernel instead grew the step five-fold on a
+NaN error (wp.max(NaN, 1e-10) returns 1e-10, so the controller factor clamped to FAC_MAX) and
+then spun to max_steps.
+
+Initial step: when the caller passes dt0 <= 0 (dt0=None at the driver), each trajectory gets
+its own Hairer-Norsett-Wanner II.4 starting step (two extra field evaluations, once); a given
+dt0 > 0 is used verbatim.
+
+Exit status (SolveResult.status, per trajectory): 0 reached t1; 1 exhausted max_steps; 2 the
+step size collapsed to the underflow floor 4*eps*max(|t0|, t1-t0) (with float64 eps, as in
+record_jax.py), or the step could no longer advance the clock (t+h == t) — a singular or
+persistently non-finite right-hand side. The same three codes the general stiff recorders use.
 """
 import functools
 
@@ -68,6 +86,20 @@ ERR_FLOOR = 1e-10
 FAC_MIN = 0.2
 FAC_MAX = 5.0
 ORDER_EXP = -1.0 / 3.0
+
+# Per-trajectory initial-step estimate (Hairer-Norsett-Wanner II.4), used when the caller
+# passes dt0 <= 0 (i.e. dt0=None at the driver). Named at module level so a JAX-side
+# reference can import the exact same constants. Two departures from the textbook are
+# forced by measurement (see the module docstring and the L1 spec): the textbook's absolute
+# 1e-6 starting guard is replaced by 1e-6*span (an absolute 1e-6 s underflows on the 3e14 s
+# chemistry horizon), and the returned step is clipped to at least 4*floor so the underflow
+# test cannot fire on the very first step.
+INIT_SPAN_FRAC = 1e-6      # h0 = 1e-6*span when the state or field norm is tiny; also h1 floor
+INIT_SMALL = 1e-5          # "tiny norm" threshold on d0/d1
+INIT_TINY = 1e-15          # "flat second derivative" threshold on max(d1, d2)
+INIT_FRAC = 0.01           # 0.01*d0/d1 (first guess) and 0.01/m (refined guess)
+INIT_H0_MULT = 100.0       # the refined step may not exceed 100*h0
+INIT_H0_FLOOR_FRAC = 1e-3  # h1 floor at 1e-3*h0 when the second derivative is flat
 
 
 _PRECISION_TYPES = {
@@ -258,11 +290,23 @@ _FIELD_REGISTRY = {
     "hires": (make_hires, 8),
 }
 
+# field_key -> n_params, for generated fields that carry their own vecP param type.
+# Built-in fields (robertson, hires, linstiff_*) are absent and keep the padded vecD
+# path. Mirrors _warp_kernel._VECP_FIELDS but stores the length, not just membership.
+_VECP_LEN = {}
 
-def register_field(key, builder, dim):
+
+def register_field(key, builder, dim, *, n_params=None):
     """Register a ``builder(wp_scalar) -> (field, jac, vecD, matDD)`` under ``key``
-    (dim ``dim``). Idempotent: a key already present is left untouched."""
-    _FIELD_REGISTRY.setdefault(key, (builder, int(dim)))
+    (dim ``dim``). Idempotent: a key already present is left untouched.
+
+    ``n_params`` (generated fields only): the field carries its own length-``n_params``
+    ``vecP`` param type, so the launchers require an exactly ``(n, n_params)`` batch
+    instead of padding/truncating to ``dim``. Left ``None`` for built-in fields."""
+    if key not in _FIELD_REGISTRY:
+        _FIELD_REGISTRY[key] = (builder, int(dim))
+        if n_params is not None:
+            _VECP_LEN[key] = int(n_params)
 
 
 def register_linstiff(key, A):
@@ -317,6 +361,22 @@ def field_dim(field_key):
     return _field_entry(field_key)[1]
 
 
+def field_nparams(field_key):
+    """Registered ``n_params`` for a generated field, or ``None`` for a built-in
+    (padded-``vecD``) field."""
+    return _VECP_LEN.get(field_key)
+
+
+def param_type(field_key, vecD, wp_scalar):
+    """Param vector type the kernel and the param array use for ``field_key``:
+    ``vecD`` for a built-in (padded) field, else the field's own length-``max(P, 1)``
+    ``vecP``."""
+    P = _VECP_LEN.get(field_key)
+    if P is None:
+        return vecD
+    return wp.types.vector(length=max(int(P), 1), dtype=wp_scalar)
+
+
 # ---------------------------------------------------------------------------------
 # The stiff Rosenbrock23 kernel factory. Cached on (field_key, D, precision).
 # ---------------------------------------------------------------------------------
@@ -338,10 +398,26 @@ def _make_rosenbrock_kernel(field_key, D, precision):
         raise ValueError(
             f"stiff field {field_key!r} has dim {reg_dim}, but D={D} was requested")
     field_func, jac_func, vecD, matDD = builder(wp_scalar)
+    # Param vector type: vecD for a built-in (padded) field, else the field's own
+    # length-max(P, 1) vecP (matches the field/Jacobian @wp.func signatures and the
+    # param array warp_rosenbrock._launch builds).
+    param_dtype = param_type(field_key, vecD, wp_scalar)
 
     # Rosenbrock constants as typed literals.
     dcoef = float(_D_COEF)
     e32 = float(_E32)
+    # Underflow floor scale: floor = eps4 * max(|t0|, t1-t0). The reference device recorder
+    # (record_jax.py) always uses float64 eps for this floor regardless of the run precision,
+    # and catches the precision-relative underflow with the t+h==t test instead. We match it:
+    # a float32-scaled floor (4*1.19e-7*span) is ~10^9 times coarser and would reject the
+    # legitimately small steps a float32 stiff transient needs (Robertson's first step ~1e-4
+    # on a 1e4 horizon sits below that coarse floor). The spec named a per-precision eps here;
+    # this deviation keeps the float32 stiff path working and matches record_jax.py's floor.
+    eps4 = 4.0 * float(np.finfo(np.float64).eps)
+    # D as a typed float literal (distinct Python name from the int D that range() unrolls
+    # over): in a @wp.func, casting the int D via wp_scalar(D) confuses the range() unroll,
+    # so the WRMS-norm divisor uses this float literal instead.
+    d_float = float(D)
 
     @wp.func
     def _gauss_solve(A: matDD, b: vecD):
@@ -380,10 +456,49 @@ def _make_rosenbrock_kernel(field_key, D, precision):
             out[i] = s / M[i, i]
         return out
 
+    @wp.func
+    def _initial_step(t: wp_scalar, y: vecD, p: param_dtype, span: wp_scalar,
+                      rtol: wp_scalar, atol: wp_scalar):
+        # Hairer-Norsett-Wanner II.4 starting-step estimate with the kernel's own WRMS norm
+        # (sc_i = atol + rtol*|y_i|, RMS over D) and the controller's 1/3 error exponent. Two
+        # field evaluations. Departures from the textbook (span-scaled guard, clip to 4*floor)
+        # are documented at module level and forced by the chemistry horizon.
+        f0 = field_func(t, y, p)
+        s0 = wp_scalar(0.0)
+        s1 = wp_scalar(0.0)
+        for i in range(D):
+            sc = atol + rtol * wp.abs(y[i])
+            a = y[i] / sc
+            b = f0[i] / sc
+            s0 = s0 + a * a
+            s1 = s1 + b * b
+        d0 = wp.sqrt(s0 / wp_scalar(d_float))
+        d1 = wp.sqrt(s1 / wp_scalar(d_float))
+        if d0 < wp_scalar(INIT_SMALL) or d1 < wp_scalar(INIT_SMALL):
+            h0 = wp_scalar(INIT_SPAN_FRAC) * span
+        else:
+            h0 = wp.min(wp_scalar(INIT_FRAC) * d0 / d1, span)
+        f1 = field_func(t + h0, y + h0 * f0, p)
+        s2 = wp_scalar(0.0)
+        for i in range(D):
+            sc = atol + rtol * wp.abs(y[i])
+            c = (f1[i] - f0[i]) / sc
+            s2 = s2 + c * c
+        d2 = wp.sqrt(s2 / wp_scalar(d_float)) / h0
+        m = wp.max(d1, d2)
+        if m <= wp_scalar(INIT_TINY):
+            h1 = wp.max(wp_scalar(INIT_SPAN_FRAC) * span,
+                        wp_scalar(INIT_H0_FLOOR_FRAC) * h0)
+        else:
+            h1 = wp.pow(wp_scalar(INIT_FRAC) / m, wp_scalar(1.0) / wp_scalar(3.0))
+        floor = wp_scalar(eps4) * wp.max(wp.abs(t), span)
+        return wp.clamp(wp.min(wp_scalar(INIT_H0_MULT) * h0, h1),
+                        wp_scalar(4.0) * floor, span)
+
     @wp.kernel
     def _rosenbrock23_adaptive(
         y0: wp.array(dtype=vecD),
-        params: wp.array(dtype=vecD),         # per-trajectory param vector (k1,k2,k3 / ignored)
+        params: wp.array(dtype=param_dtype),  # per-trajectory param vector (vecD for built-ins, vecP for generated fields)
         conf: wp.array(dtype=wp_scalar),      # [t0, t1, rtol, atol, dt0]
         max_steps: int,
         record: int,                          # 1 -> write accepted-dt sequence
@@ -398,15 +513,24 @@ def _make_rosenbrock_kernel(field_key, D, precision):
         t1 = conf[1]
         rtol = conf[2]
         atol = conf[3]
-        dt = conf[4]
         y = y0[jt]
         p = params[jt]
+        t0v = t                       # original start; the floor scale is fixed at it
+        span = t1 - t0v
+        floor = wp_scalar(eps4) * wp.max(wp.abs(t0v), span)
+        dt = conf[4]
+        if dt <= wp_scalar(0.0):       # dt0 <= 0 (None at the driver): estimate per trajectory
+            dt = _initial_step(t, y, p, span, rtol, atol)
         acc = int(0)
         rej = int(0)
+        st = int(0)                    # 0 reached t1, 1 exhausted max_steps, 2 step underflow
         for _ in range(max_steps):
             if t >= t1:
                 break
             h = wp.min(dt, t1 - t)
+            if t + h == t or h <= floor:   # step-size underflow (singular / persistent non-finite)
+                st = int(2)
+                break
             J = jac_func(t, y, p)
             # W = I - d*h*J  (build the identity, then subtract).
             W = matDD()
@@ -431,24 +555,31 @@ def _make_rosenbrock_kernel(field_key, D, precision):
                 comp = err_vec[i] / sc
                 ssum = ssum + comp * comp
             err = wp.sqrt(ssum / wp_scalar(D))
-            if err <= wp_scalar(1.0):
-                t = t + h
-                y = ynew
-                if record == 1:
-                    dt_rec[acc, jt] = h
-                acc = acc + 1
-            else:
+            # A non-finite error estimate or trial state is a rejection with the minimum
+            # step factor and NO controller update (record_jax.py). The released kernel let
+            # the controller act on a NaN error: wp.max(NaN, 1e-10) = 1e-10, so the factor
+            # clamped to FAC_MAX and the step grew five-fold, then spun to max_steps.
+            if not (wp.isfinite(err) and wp.isfinite(ynew)):
                 rej = rej + 1
-            # Order-2 I-controller (exponent -1/3) after BOTH accept and reject.
-            fac = wp_scalar(SAFETY) * wp.pow(
-                wp.max(err, wp_scalar(ERR_FLOOR)), wp_scalar(ORDER_EXP))
-            dt = h * wp.clamp(fac, wp_scalar(FAC_MIN), wp_scalar(FAC_MAX))
+                dt = h * wp_scalar(FAC_MIN)
+            else:
+                if err <= wp_scalar(1.0):
+                    t = t + h
+                    y = ynew
+                    if record == 1:
+                        dt_rec[acc, jt] = h
+                    acc = acc + 1
+                else:
+                    rej = rej + 1
+                # Order-2 I-controller (exponent -1/3) after BOTH accept and reject.
+                fac = wp_scalar(SAFETY) * wp.pow(
+                    wp.max(err, wp_scalar(ERR_FLOOR)), wp_scalar(ORDER_EXP))
+                dt = h * wp.clamp(fac, wp_scalar(FAC_MIN), wp_scalar(FAC_MAX))
         y_out[jt] = y
         n_acc[jt] = acc
         n_rej[jt] = rej
-        if t >= t1:
-            status[jt] = 0
-        else:
-            status[jt] = 1
+        if st == int(0) and t < t1:    # loop fell out on max_steps, not on t1 or underflow
+            st = int(1)
+        status[jt] = st
 
     return _rosenbrock23_adaptive, vecD, matDD, wp_scalar, np_dtype

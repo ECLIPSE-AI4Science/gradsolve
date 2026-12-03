@@ -4,7 +4,7 @@ description = "Differentiable ensemble solvers for differential equations on GPU
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "LICENSES/diffrax-Apache-2.0.txt"]
 authors = [{ name = "Alessio Spurio Mancini" }]
 dependencies = ["numpy>=1.25", "jax>=0.5.0"]
 dynamic = ["version"]
@@ -34,7 +34,7 @@ docs = ["sphinx", "furo", "myst-parser"]
 # Everything a user might want at once.
 all = ["warp-lang>=1.14", "diffrax>=0.5"]
 # Maintainer release toolchain (build, publish, validate). Pinned so the local
-# gates and CI use identical tool versions.
+# checks and CI use identical tool versions.
 release = ["build==1.5.0", "twine==6.2.0", "cffconvert==2.0.0", "detect-secrets==1.5.0"]
 
 [project.urls]

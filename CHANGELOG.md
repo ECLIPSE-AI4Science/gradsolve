@@ -7,6 +7,112 @@ follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres
 This file records user-facing library changes per release. Releases before 0.2.1 predate the
 public repository; their entries are kept for reference.
 
+## [0.5.0] - 2026-12-03
+
+Everything below is opt-in: with every new option left at its default, a `cuda_rodas5p` build gives the same
+results as in 0.4.0. Versions 0.3.0 and 0.4.0 were
+not published on their own; their entries below are part of this release, which follows 0.2.1 on PyPI.
+
+### Added
+- `cuda_rodas5p.build(..., layout="warp")`: one warp per trajectory, for small batches. The vector work of a
+  step (stage vectors, matrix formation, error norm, pivot and residual tests, dense output) runs across the 32
+  lanes; the LU factor and the stage solves stay serial on lane 0. It works with forward-only builds and with
+  `tangents=NT` (one warp carries the primal once and all NT directions). `warp_field="code"` reproduces the
+  per-thread build bit for bit on the CPU build; `warp_field="matvec"` forms the stage field as
+  J(t_i) Y_i (and J(t_i) dY_i + dJ(t_i) Y_i for tangents) and agrees to round-off.
+- `precision="float32"` (forward builds): the whole kernel in single precision. `run` casts the
+  prepared float64 inputs to float32 on the device; `yf` and `S` come back as float32.
+  `src_dtype="float32"` on tangent builds stores the source tangents in float32 with float64 arithmetic.
+  `lu_reciprocal=True | "exact"` replaces the divisions in the LU solves by reciprocals.
+- Tangent-build options (per-thread tangent builds): `tan_check` (`"componentwise"` default, `"last"`, `"off"`) sets
+  which tangent stage solves get a residual test; `tan_field="matvec"`; `fuse_start=True` (also on forward
+  builds) evaluates the right-hand side, its Jacobian and its time derivative at the step start in one generated
+  function; `tan_late=True` with `prepare_device(..., tan_start=)` starts each tangent direction at its own time and
+  holds it at zero before; `tan_precision="float32"` or `"mixed"` runs the tangent arithmetic in float32 with the
+  primal, its LU and all inputs and outputs in float64; `stage_accum="running"` forms the Rodas5P stage
+  combinations incrementally (not bitwise equal to the default).
+- `gradsolve.cuda.onelaunch` (`build_onelaunch`, `prepare(..., t_stop2=)`): two `cuda_rodas5p` builds and a
+  user remap (traced to C) in one kernel launch. Phase 1 runs to `t1 = min(t_switch, t_end)`, the remap is applied,
+  and phase 2 runs to `t_end` (or to `t_stop2`) with a fresh step-size controller. Per-trajectory results equal the
+  two separate launches.
+- `gradsolve.cuda.parlaunch` (`build_parallel`, `build_chain`): K warp builds in one launch, either side by side on
+  disjoint trajectory sets or chained as consecutive phases with an in-kernel hand-off of the state.
+- `run()` and `prepare_device()` of `cuda_rodas5p` outside a trace now execute as one cached compiled function
+  each, removing about twenty small XLA calls per call; the outputs are bitwise those of the previous path.
+- `build_onelaunch_tan` and `build_onelaunch_tan3` in `gradsolve.cuda.onelaunch`: the one-launch composition for per-thread
+  tangent builds. Each thread carries one tangent direction through phase 1, the remap and its derivative (traced to
+  C), phase 2, and, for `build_onelaunch_tan3`, a third phase started from a selection of phase 2's end state and
+  tangent. With `onelaunch.TAN_START_AFTER_SAVES = True` the later phases also start when phase 1 reports saves before
+  `t0`. Results equal the separate launches (bitwise where the remap derivative is not involved).
+- `norm_window=(idx, T, n[, w])`: extra states enter the step-error norm weighted by 1 / (1 + (t / T)^n), with the
+  divisor unchanged.
+- `precision="float32"` on per-thread tangent builds (with `tan_check="off"`): primal, tangents, LU and the in-kernel
+  arithmetic in single precision. `tan_precision="float32_dt64"` keeps the time-derivative piece in double.
+
+### Fixed
+- CPU builds on Linux with GCC: two warp-layout builds of the same precision in one process shared one host
+  work area (GCC merges a static local of an inline function across every loaded library). The second, larger one
+  wrote past the first, and the interpreter could abort at exit with "free(): invalid pointer". CPU builds are now
+  compiled with `-fno-gnu-unique` under GCC; generated sources, kernel keys and CUDA builds are unchanged.
+- Warp kernels with more than 48 KB of shared memory: the opt-in to the larger limit was remembered in a
+  process-wide static shared by every loaded kernel library, so a second build of the same size skipped it and its
+  launch failed with "invalid argument". The opt-in is now made per library and on every launch, and a failed
+  launch reports the geometry and the limits.
+
+## [0.4.0] - 2026-11-30 (not published on its own; included in 0.5.0)
+
+### Added
+- `gradsolve.cuda.cuda_rodas5p`: a stiff ensemble solver for a JAX right-hand side `f_jax(t, y, p)`,
+  one adaptive Rodas5P integration (order 5(4)) per trajectory. The right-hand side, its sparse
+  Jacobian and its time derivative are traced from `f_jax` and written out as C, and the linear
+  solves use a sparse LU with a pattern fixed at build time. It has a CPU build (a host C++
+  compiler) and a CUDA build, both called through `jax.ffi`. The calls are `build`,
+  `prepare` / `prepare_device`, `run` and `solve`; see `docs/api.md` and the new
+  `examples/10_stiff_rodas5p.py`. The router does not choose this engine; it is called by name.
+  - Saves at requested times through dense output (`sources=`), written in the same launch as the
+    solve, with a per-trajectory save-time table.
+  - Forward sensitivities computed inside the kernel (`tangents=NT`): the tangent of the final
+    state and of the saves along `NT` seed directions. There is no reverse-mode gradient.
+  - `cpu_threads=True` (CPU build): the host call runs the trajectories on several threads.
+    The results are bitwise those of the serial build.
+
+## [0.3.0] - 2026-11-30 (not published on its own; included in 0.5.0)
+
+### Added
+- Fused Verner 7(6) explicit kernel for ensembles, opt-in as `engine="warp_vern7"` (ten stages,
+  seventh-order step with a sixth-order error estimate). It is never chosen automatically. Its
+  record-and-replay gradient follows the same scheme as the Tsit5 engines. The register-vector
+  limit for this kernel is 48 states (64 for Tsit5).
+- Dense output (`saveat`) written inside the fused explicit kernels: `solve(engine="warp_ode"
+  | "warp_vern7", saveat=ts)` on a registered field now returns the saved states from a single
+  launch. They agree with the JAX replay's saved states to the floating-point parity floor of the
+  two paths, while the accepted and rejected steps and the final state are unchanged by saving.
+  `saveat_dense=True` is not available on these engines.
+- `dt0` argument on the fused stiff solver and on the stiff recording and replay builders.
+  `dt0=None` (the new default) estimates a starting step per trajectory inside the kernel; a
+  given value is used as it stands.
+- `SolveResult.status`: per-trajectory exit code of the fused stiff solver (0 reached `t1`,
+  1 exhausted `max_steps`, 2 step size underflow). It is `None` for engines that report no status.
+
+### Changed
+- Stiff fields registered with `register_jax_field(stiff=True)` may have more parameters than
+  state variables. The fused stiff kernel hands the field its own parameter vector of length
+  `n_params`, and `fused_rosenbrock_backward` returns the full parameter gradient. The built-in
+  stiff fields behave as before. A generated field requires a batch of exactly `n_params` columns;
+  a different width raises `ValueError`.
+- The record of the accepted step mesh of the fused stiff kernel starts from the per-trajectory
+  step above, so the recorded mesh of stiff gradients differs from 0.2.1 (pass
+  `dt0=(t1 - t0) / 100` for the earlier fixed starting step).
+
+### Fixed
+- Fused stiff kernel: a non-finite trial step is now rejected and the step is shrunk by the
+  minimum factor, instead of growing the step and running to `max_steps` on a NaN step. Stiff
+  problems that returned all-NaN states under 0.2.1 now reach `t1`. A step size that falls to the
+  underflow floor, or that fails to advance the clock, is reported as status 2.
+- `cuda_tsit5` and `cuda_rosenbrock23` with `device="cpu"` place their inputs on the CPU device. On a
+  host with a visible GPU the inputs went to the default (GPU) device and the CPU handler was
+  not found.
+
 ## [0.2.1] - 2026-09-02
 
 First public release.

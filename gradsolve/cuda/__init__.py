@@ -1,12 +1,44 @@
-"""gradsolve CUDA lane — hand-written CUDA forward-only engines via ``jax.ffi``.
+"""gradsolve CUDA lane: hand-written CUDA engines called through ``jax.ffi``.
 
-Sibling of ``gradsolve/warp/`` (the fused/record-replay lane), kept separate so the warp
-lane stays untouched. Currently: ``cuda_tsit5`` (forward-only fused adaptive Tsit5, the
-fast forward-throughput lane). No import-time side effects — the engine module is
-import-safe on a machine without nvcc/CUDA, where ``supports()`` returns False and the
-router falls back to a scan engine.
+Sibling of ``gradsolve/warp/`` (the fused and record-and-replay lane), kept separate so the warp
+lane stays untouched. No import-time side effects: the engine modules import without nvcc or
+CUDA, where ``supports()`` returns False and the router falls back to a scan engine. Every kernel
+also has a CPU build (host C++ compiler, no GPU) used for validation.
 
-Pipeline (codegen -> build -> ffi), one module per stage, keyed throughout on
+Engine modules
+--------------
+- ``cuda_tsit5``: fused adaptive Tsit5 (nonstiff), one trajectory per thread, for a registered
+  set of problems (Lorenz, Van der Pol, linear ladder, Lorenz 96). Routed by ``dispatch.py`` when
+  ``CUDA_TSIT5_ENABLED`` is set; also reachable by name.
+- ``cuda_rosenbrock23``: fused adaptive Rosenbrock23 (stiff), one trajectory per thread, with an
+  analytic Jacobian, for a registered set of stiff problems (Robertson, HIRES, linear stiff).
+  Disabled in the router by default (``CUDA_ROSENBROCK23_ENABLED``); reachable by name.
+- ``cuda_rodas5p``: per-thread adaptive Rodas5P (stiff, order 5(4), 8 stages) for any user
+  right-hand side ``f_jax(t, y, p)``. The right-hand side, its sparse Jacobian, df/dt and a static
+  sparse LU are generated as straight-line C from the traced JAX function. Optional features:
+  saves at per-group times through dense output (``sources=``), forward sensitivities
+  (``tangents=``), and record and replay builds of the accepted-step mesh. Reachable by name
+  only; ``dispatch.py`` does not route to it. It is not imported by this package.
+
+What is differentiable
+----------------------
+- ``cuda_tsit5`` and ``cuda_rosenbrock23`` are forward-only. They register no derivative rule
+  on their FFI calls, so ``jax.grad`` and ``jax.jvp`` through them raise, and
+  ``grad_closure(engine=...)`` raises "no reverse closure".
+- ``cuda_rodas5p`` has no reverse-mode gradient and registers no ``jax.grad``, ``jax.jvp`` or
+  ``custom_vjp`` rule on its FFI calls. It does compute forward-mode sensitivities inside the
+  kernel when built with ``tangents=NT``: the caller passes NT seed directions (``dy0``,
+  ``dparams``, and optionally table, save-time and source-table seeds) to ``prepare_device``, and
+  ``run`` returns the tangent of the final state and of the saved sources along each direction.
+  These tangents integrate the variational equations on the primal's own steps (the tangent is
+  not part of the step-size error norm). Record builds store the accepted-step mesh and replay
+  builds re-run it with no controller, which supports checks of derivatives with respect to
+  quantities that move the mesh. A right-hand side containing ``custom_jvp`` or ``custom_vjp``
+  calls is refused in tangent builds; primal builds inline the primal body and warn.
+- The reverse-mode record-and-replay adjoint is in ``gradsolve/warp/`` and
+  ``gradsolve/solvers/`` (``warp_replay``, ``rodas5p_replay``), not in this package.
+
+Build pipeline of the ``cuda_tsit5`` and ``cuda_rosenbrock23`` kernels (codegen -> build -> ffi), one module per stage, keyed throughout on
 ``(field_key, D, precision[, platform])``:
 
 1. ``_fields.py`` — ``emit_field(field_key, D)`` returns the C++ ``field(...)`` body for one

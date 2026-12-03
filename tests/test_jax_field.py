@@ -124,21 +124,21 @@ from gradsolve.warp._warp_rosenbrock import make_hires, make_robertson  # noqa: 
 from gradsolve.warp.jax_field import jaxpr_to_warp_jacobian  # noqa: E402
 
 
-def _eval_jac(jac, vecD, matDD, t, y, p):
-    """Evaluate a jac(t, y: vecD, p: vecD) -> matDD on a batch via a probe kernel."""
+def _eval_jac(jac, vecD, matDD, vecP, t, y, p):
+    """Evaluate a jac(t, y: vecD, p: vecP) -> matDD on a batch via a probe kernel."""
     n = y.shape[0]
 
     @wp.kernel
     def probe(tb: wp.array(dtype=wp.float64),
               yb: wp.array(dtype=vecD),
-              pb: wp.array(dtype=vecD),
+              pb: wp.array(dtype=vecP),
               out: wp.array(dtype=matDD)):
         j = wp.tid()
         out[j] = jac(tb[j], yb[j], pb[j])
 
     tb = wp.array(t, dtype=wp.float64, device="cpu")
     yb = wp.array(y, dtype=vecD, device="cpu")
-    pb = wp.array(p, dtype=vecD, device="cpu")
+    pb = wp.array(p, dtype=vecP, device="cpu")
     out = wp.zeros(n, dtype=matDD, device="cpu")
     wp.launch(probe, dim=n, inputs=[tb, yb, pb, out], device="cpu")
     return out.numpy()  # (n, D, D)
@@ -179,6 +179,17 @@ def _hires_jax(t, y, p):
     ])
 
 
+def _wide_stiff_jax(t, y, p):
+    # dim=2, n_params=5 (n_params > dim): a stiff 2x2 linear system whose rate constants
+    # span 1e-2..1e3. Unpacks the full length-5 p, which the old length-dim padded param
+    # could not carry. y0' = -(p0+p1)*y0 + p2*y1 ; y1' = p3*y0 - p4*y1.
+    p0, p1, p2, p3, p4 = p[0], p[1], p[2], p[3], p[4]
+    return jnp.array([
+        -(p0 + p1) * y[0] + p2 * y[1],
+        p3 * y[0] - p4 * y[1],
+    ])
+
+
 def test_generated_robertson_field_and_jac_match_handwritten():
     rng = np.random.default_rng(0)
     y = rng.uniform(0.0, 1.0, size=(100, 3))
@@ -198,8 +209,8 @@ def test_generated_robertson_field_and_jac_match_handwritten():
     hand_f = _eval_field_vec_param(hand_field, vec3, vec3, t, y, p)
     np.testing.assert_allclose(gen_f, hand_f, rtol=1e-15, atol=0.0)
 
-    gen_j = _eval_jac(jac, vecDj, matDD, t, y, p)
-    hand_j = _eval_jac(hand_jac, vec3, mat33, t, y, p)
+    gen_j = _eval_jac(jac, vecDj, matDD, vecPj, t, y, p)
+    hand_j = _eval_jac(hand_jac, vec3, mat33, vec3, t, y, p)
     np.testing.assert_allclose(gen_j, hand_j, rtol=1e-15, atol=0.0)
 
 
@@ -219,17 +230,26 @@ def test_generated_hires_field_and_jac_match_handwritten():
     hand_f = _eval_field_vec_param(hand_field, vec8, vec8, t, y, p)
     np.testing.assert_allclose(gen_f, hand_f, rtol=1e-15, atol=0.0)
 
-    gen_j = _eval_jac(jac, vecDj, matDD, t, y, p)
-    hand_j = _eval_jac(hand_jac, vec8, mat88, t, y, p)
+    gen_j = _eval_jac(jac, vecDj, matDD, vecPj, t, y, p)
+    hand_j = _eval_jac(hand_jac, vec8, mat88, vec8, t, y, p)
     np.testing.assert_allclose(gen_j, hand_j, rtol=1e-15, atol=0.0)
 
 
-def test_jacobian_requires_nparams_le_dim():
+def test_jacobian_allows_nparams_gt_dim():
+    # dim=1, n_params=2: the stiff Jacobian translator now gives the field its own
+    # length-2 vecP (no n_params <= dim limit). d/dy0 of (p0*y0 + p1) is p0.
     def two_param(t, y, p):
-        return jnp.array([p[0] * y[0] + p[1] * y[1]])
+        return jnp.array([p[0] * y[0] + p[1]])
 
-    with pytest.raises(UnsupportedRHS):
-        jaxpr_to_warp_jacobian(two_param, 1, 2, wp_scalar=wp.float64)
+    jac, vecDj, matDD, vecPj = jaxpr_to_warp_jacobian(two_param, 1, 2, wp_scalar=wp.float64)
+    assert vecPj._length_ == 2  # the field carries a length-n_params param vector
+
+    rng = np.random.default_rng(0)
+    y = rng.uniform(-2.0, 2.0, size=(100, 1))
+    p = rng.uniform(-2.0, 2.0, size=(100, 2))
+    t = rng.uniform(0.0, 1.0, size=100)
+    gen_j = _eval_jac(jac, vecDj, matDD, vecPj, t, y, p)
+    np.testing.assert_allclose(gen_j[:, 0, 0], p[:, 0], rtol=1e-14, atol=0.0)
 
 
 # --- Version-robust coverage: right-hand sides built with ``jnp.stack``
@@ -299,10 +319,8 @@ def test_every_elementary_reference_problem_translates(prob):
     if prob.is_stiff:
         jac, vecDj, matDD, vecPj = jaxpr_to_warp_jacobian(
             prob.f_jax, dim, npar, wp_scalar=wp.float64)
-        pfull = np.zeros((100, dim))
-        if npar > 0:
-            pfull[:, :npar] = p[:, :npar]
-        gen_j = _eval_jac(jac, vecDj, matDD, t, y, pfull)
+        pj = p[:, :npar] if npar > 0 else p[:, :1]
+        gen_j = _eval_jac(jac, vecDj, matDD, vecPj, t, y, pj)
         jf = jax.jacfwd(prob.f_jax, argnums=1)
         ref_j = np.array([
             np.asarray(jf(float(t[i]), jnp.asarray(y[i]),
@@ -371,8 +389,9 @@ def test_registered_generated_field_matches_jax_recorder():
 
     Measured floors on these batches (max relative accepted-dt gap):
       * Lorenz (Tsit5):      ~4.4e-9  -> pinned rtol 1e-8
-      * Van der Pol (Tsit5): ~2.9e-8  -> pinned rtol 1e-7 (a stiffer nonstiff RHS
-                                          amplifies the per-expression ULP more than Lorenz)
+      * Van der Pol (Tsit5): 1.85e-8 (arm64), 1.84e-7 (x86) -> pinned rtol 4e-7
+                             (about twice the larger gap; a stiffer nonstiff RHS amplifies the
+                             per-expression ULP more than Lorenz)
       * Robertson (Rosenbrock23): ~2.9e-9 -> pinned rtol 1e-8.
     The Robertson cross-check uses ROSENBROCK23_METHOD (order 2/3 — the method the fused
     stiff kernel actually runs), not Rodas5P (order 5): two different-order integrators
@@ -408,7 +427,7 @@ def test_registered_generated_field_matches_jax_recorder():
     assert np.array_equal(ga, na_j)
     assert np.array_equal(gr, nr_j)
     gap = _max_rel_dt_gap(_accepted_from_fused(gdt, ga), _accepted_from_jax(dts_j, na_j))
-    assert gap <= 1e-7, gap
+    assert gap <= 4e-7, gap
 
     # --- Robertson (stiff, Rosenbrock23) ---
     register_jax_field("user_gen_robertson", _robertson_jax, 3, 3, stiff=True)
@@ -431,6 +450,37 @@ def test_registered_generated_field_matches_jax_recorder():
     assert np.array_equal(gr, nr_j)
     gap = _max_rel_dt_gap(_accepted_from_fused(gdt, ga), _accepted_from_jax(dts_j, na_j))
     assert gap <= 1e-8, gap
+
+    # --- Wide stiff field (dim 2, n_params 5 > dim), Rosenbrock23 ---
+    # The L4 case: a generated stiff field with more parameters than state variables solves
+    # on the fused kernel and its mesh matches the device JAX recorder. A wrong-width batch
+    # raises (no silent pad/truncate for a generated field).
+    register_jax_field("user_gen_wide_stiff", _wide_stiff_jax, 2, 5, stiff=True)
+    rng = np.random.default_rng(3)
+    nw = 8
+    y0 = rng.uniform(0.5, 1.5, size=(nw, 2))
+    pw = np.column_stack([
+        rng.uniform(1e-2, 1e-1, size=nw),   # p0
+        rng.uniform(1e2, 1e3, size=nw),     # p1 (fast) -> stiff
+        rng.uniform(1e-1, 1.0, size=nw),    # p2
+        rng.uniform(1e-1, 1.0, size=nw),    # p3
+        rng.uniform(1e2, 1e3, size=nw),     # p4 (fast) -> stiff
+    ])
+    t1w = 1.0
+    common_w = dict(t0=_T0, t1=t1w, rtol=_RTOL, atol=_ATOL, dt0=(t1w - _T0) / 100.0,
+                    max_steps=_MS, record=1, device="cpu")
+    _gy, ga, gr, _gs, gdt = warp_rosenbrock._launch(
+        y0, pw, field_key="user_gen_wide_stiff", dim=2, **common_w)
+    _yf, dts_j, na_j, nr_j = record_adaptive_jax(
+        ROSENBROCK23_METHOD, _wide_stiff_jax, y0, pw, _T0, t1w, rtol=_RTOL, atol=_ATOL)
+    assert np.array_equal(ga, na_j)
+    assert np.array_equal(gr, nr_j)
+    gap = _max_rel_dt_gap(_accepted_from_fused(gdt, ga), _accepted_from_jax(dts_j, na_j))
+    assert gap <= 1e-8, gap
+    # A (n, 4) batch (one column short) raises rather than being padded.
+    with pytest.raises(ValueError):
+        warp_rosenbrock._launch(
+            y0, pw[:, :4], field_key="user_gen_wide_stiff", dim=2, **common_w)
 
 
 # --- Routing fused="auto"|True|False ------------------------------------------------

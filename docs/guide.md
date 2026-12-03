@@ -376,6 +376,106 @@ transcendentals, and static-index reshapes, slices and concatenations); anything
 
 ---
 
+## 8. Stiff ensembles from a JAX right-hand side with cuda_rodas5p
+
+Section 7 turns a JAX right-hand side into a fused Warp kernel. `gradsolve.cuda.cuda_rodas5p` is a
+second way to run a stiff right-hand side of your own on the GPU, and it is a separate engine with its
+own calls. It integrates each trajectory with an adaptive Rodas5P method (order 5(4)). It traces
+`f_jax(t, y, p)` once for the right-hand side, its sparse Jacobian and the time derivative, writes them
+out as C, and factors the stage matrices with a sparse LU whose pattern is fixed at build time. The
+same source builds for the CPU (a C++ compiler on the PATH) and for CUDA (`device="cuda"`), so you can
+write and test on a laptop.
+
+It differs from the engines of Sections 3 to 7 in three ways. The router never picks it; you call it
+by name. It saves states at requested times from dense output, in the same launch as the solve. And it
+can integrate forward sensitivities along several directions inside the kernel. It has no reverse
+mode: for a reverse-mode gradient of a stiff ensemble stay with `grad_closure` and Section 5.
+
+```python
+import numpy as np, jax.numpy as jnp
+import gradsolve
+from gradsolve.cuda import cuda_rodas5p as cr
+
+def robertson(t, y, p):                      # per trajectory: y is (3,), p is (3,)
+    return jnp.stack([-p[0] * y[0] + p[2] * y[1] * y[2],
+                      p[0] * y[0] - p[1] * y[1] ** 2 - p[2] * y[1] * y[2],
+                      p[1] * y[1] ** 2])
+
+n, nsave = 4, 4
+y0 = np.tile([1.0, 0.0, 0.0], (n, 1))
+params = np.array([0.04, 3.0e7, 1.0e4]) * (1 + 0.2 * np.random.default_rng(7).uniform(size=(n, 3)))
+ts = np.linspace(0.5, 5.0, nsave)
+
+# Build once: saves (here the state itself) and two forward-sensitivity directions.
+h = cr.build(robertson, 3, 3, 0, device="cpu", tangents=2,
+             sources=lambda t, y, p, s: y, src_row=1)
+
+dparams = np.zeros((2, n, 3))
+dparams[0, :, 0] = params[:, 0]              # direction 0: scale k1
+dparams[1, :, 2] = params[:, 2]              # direction 1: scale k3
+
+inp = cr.prepare_device(h, jnp.asarray(y0), jnp.asarray(params), t0=0.0, t1=5.0,
+                        rtol=1e-10, atol=1e-14, save_times=jnp.asarray(ts),
+                        srctab=jnp.zeros((1, nsave)), order=None,
+                        dy0=jnp.zeros((2, n, 3)), dparams=jnp.asarray(dparams))
+yf, n_acc, n_rej, status, S, dyf, dS, tstatus = cr.run(h, inp)
+# yf (3, n)   S (n, nsave, 3)   dyf (2, n, 3)   dS (2, n, nsave, 3)   status, tstatus all 0
+```
+
+Without `tangents=` the build returns `(yf, n_acc, n_rej, status, S)`, and without `sources=` the
+first four. `cr.solve(h, y0, params, rtol=..., atol=..., t0=..., t1=..., save_times=..., srctab=...)`
+does the same on host arrays and returns a `SolveResult` (`y_final`, `sources`, the step counts and
+`status`), but not the tangent outputs. The layouts, the status codes and the limits (a right-hand side
+that is only continuous in `t`, for example) are listed in
+[`docs/api.md`](api.md#gradsolvecudacuda_rodas5p). `examples/10_stiff_rodas5p.py` is the runnable
+version of this section; it also checks the tangents against central differences of the solve.
+
+### Options for tangent builds and small batches
+
+A build can be tuned without changing the solver. These keywords of `cr.build` are opt-in, and every default
+leaves the build as it was in 0.4.0. The full list, with defaults and restrictions, is in
+[`docs/api.md`](api.md#options-of-cuda_rodas5p-added-in-050-and-the-one-launch-modules).
+
+- `tan_check="off"` (or `"last"`), `tan_field="matvec"`, `fuse_start=True`, `stage_accum="running"`: fewer residual
+  tests, a cheaper tangent stage field, one shared evaluation of the right-hand side at the step start, and incremental
+  stage sums. Each one reduces the work per step; the API reference says which of them keep the results bit for bit.
+- `tan_late=True` with `prepare_device(..., tan_start=)`: a tangent direction that is zero before some time does no work
+  before it.
+- `tan_precision="float32"`, `"float32_dt64"` or `"mixed"`: the tangent arithmetic in float32 while the primal solution
+  stays in float64. `precision="float32"` runs the whole kernel in single precision, tangent builds included.
+- `layout="warp"`: one warp per trajectory, for batches smaller than the GPU can fill with threads.
+- `norm_window=(idx, T, n[, w])`: extra states in the error norm, weighted 1 / (1 + (t / T)^n).
+
+```python
+# The Robertson build of this section with float32 tangents: the primal solution is unchanged,
+# the tangent arithmetic runs in float32 (needs tan_check="off").
+h32 = cr.build(robertson, 3, 3, 0, device="cpu", tangents=2,
+               tan_check="off", tan_precision="float32_dt64", fuse_start=True)
+inp = cr.prepare_device(h32, jnp.asarray(y0), jnp.asarray(params), t0=0.0, t1=5.0,
+                        rtol=1e-8, atol=1e-12, order=None,
+                        dy0=jnp.zeros((2, n, 3)), dparams=jnp.asarray(dparams))
+yf, n_acc, n_rej, status, dyf, tstatus = cr.run(h32, inp)    # no sources: no S and dS
+```
+
+For problems that switch systems at a trajectory-dependent time, `gradsolve.cuda.onelaunch` runs both phases and the map
+between them in a single kernel launch (`build_onelaunch` for a forward solve, `build_onelaunch_tan` and
+`build_onelaunch_tan3` with forward sensitivities), and `gradsolve.cuda.parlaunch` runs several warp builds in one launch
+(`build_parallel`, `build_chain`). The API reference lists their requirements and shows a call of each.
+
+**What the engine builds on.** `cuda_rodas5p` integrates each trajectory with the Rosenbrock-Wanner method Rodas5P (Steinebach, 2023). The right-hand side, its sparse Jacobian and its time derivative are generated as straight-line C++ and CUDA code from the user's JAX function (Bradbury et al., 2018). Each stage solves its linear system by a sparse LU factorisation without row exchanges: the sparsity pattern is analysed once from the structure of the Jacobian, and the numerical factorisation is repeated at every step, the split into symbolic and numerical phases used by sparse direct solvers (Davis, 2006; Davis & Palamadai Natarajan, 2010). With `lu_reciprocal=True` the factorisation multiplies by the stored reciprocal of each pivot, as LAPACK's unblocked LU factorisation scales a column by the reciprocal of its pivot (Anderson et al., 1999); with `lu_reciprocal="exact"` each quotient is then corrected with fused multiply-adds (Markstein, 1990). The local error is measured in a root-mean-square norm with componentwise tolerances, sc_i = atol w_i + rtol max(|y_i|, |y_i,new|) (Hairer, Nørsett & Wanner, 1993, Sect. II.4); the optional `atol_weight` sets the weights w_i, which default to 1.
+
+**References**
+
+- Steinebach, G. (2023). Construction of Rosenbrock-Wanner method Rodas5P and numerical benchmarks within the Julia Differential Equations package. *BIT Numerical Mathematics* 63, 27. doi:10.1007/s10543-023-00967-x
+- Bradbury, J. et al. (2018). JAX: composable transformations of Python+NumPy programs. http://github.com/jax-ml/jax
+- Davis, T. A. (2006). *Direct Methods for Sparse Linear Systems*. SIAM. doi:10.1137/1.9780898718881
+- Davis, T. A. and Palamadai Natarajan, E. (2010). Algorithm 907: KLU, a direct sparse solver for circuit simulation problems. *ACM Trans. Math. Softw.* 37(3). doi:10.1145/1824801.1824814
+- Anderson, E. et al. (1999). *LAPACK Users' Guide*, 3rd edition. SIAM. doi:10.1137/1.9780898719604
+- Markstein, P. W. (1990). Computation of elementary functions on the IBM RISC System/6000 processor. *IBM J. Res. Dev.* 34(1), 111-119. doi:10.1147/rd.341.0111
+- Hairer, E., Nørsett, S. P. and Wanner, G. (1993). *Solving Ordinary Differential Equations I: Nonstiff Problems*, 2nd revised edition. Springer. doi:10.1007/978-3-540-78862-1
+
+---
+
 ## Where to look next
 
 - [`docs/api.md`](api.md) — the full public surface: every `SolveResult` field, every

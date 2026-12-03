@@ -190,7 +190,8 @@ carries only the active bracket and the `k` outputs, about `k*n*dim*8` bytes. Th
 `(y0, params)`; a fit that travels far from that point should re-record (see
 `examples/07_saveat_timeseries_fit.py`, which does exactly that).
 
-Scope — dense output exists on the **JAX scan and replay engines only**:
+Scope — dense output exists on the **JAX scan and replay engines**, and on the **fused explicit
+Warp kernels** (in one launch, since L2):
 
 | engine | `saveat` |
 |---|---|
@@ -198,14 +199,18 @@ Scope — dense output exists on the **JAX scan and replay engines only**:
 | `rodas5p_replay` (stiff record-and-replay; also the only engine accepting `saveat_dense`) | yes |
 | `vern7_replay` (nonstiff, explicit `engine=` only) | yes |
 | `fixed_step_tsit5` (10k-step scan) | yes |
+| `warp_ode`, `warp_vern7` (fused explicit; one launch, in-kernel re-step) | yes, single launch |
 | `warp_rosenbrock` replay (stiff, via `grad_closure`) | yes |
 | `fixed_step_imex` (order-1) | yes |
-| fused Warp kernels, `cuda_tsit5`, `diffrax` | **no** — `ValueError` |
+| fused stiff `warp_rosenbrock` (via `solve`), `cuda_tsit5`, `diffrax` | **no** — `ValueError` |
 
-`fixed_step_imex` is first order, so saved states carry its lower accuracy. The fused kernels
-and the `cuda_tsit5` engine hold the integration in registers and emit a final state; diffrax
-has its own `SaveAt` which this API deliberately does not wire. Naming one of them explicitly
-with `saveat` set raises `ValueError` rather than silently ignoring the request.
+`fixed_step_imex` is first order, so saved states carry its lower accuracy. `solve(engine="warp_ode"`
+or `"warp_vern7", saveat=ts)` on a registered field carries the dense output in one kernel launch
+(each thread re-steps from the accepted step's left node to reach a saved time), rerouting to the
+record-and-replay lane on an unregistered field. The fused stiff kernel (`warp_rosenbrock` via
+`solve`) and the `cuda_tsit5` engine hold the integration in registers and emit a final state;
+diffrax has its own `SaveAt` which this API deliberately does not wire. Naming one of those three
+explicitly with `saveat` set raises `ValueError` rather than silently ignoring the request.
 `engine="auto"` routes to a dense-capable engine. Unsorted or out-of-domain times raise
 `ValueError`; `y_saved[:, -1] == y_final` exactly when `t1` is in `saveat`.
 
@@ -324,8 +329,10 @@ transcendentals (`exp/log/sin/cos/tan/tanh/sqrt`), `convert_element_type`, and s
 ops (`reshape/squeeze/expand_dims/broadcast_in_dim/transpose/slice/split/concatenate/stack/
 iota`), with `jit`-wrapped sub-functions inlined. An RHS using anything else (e.g.
 `jax.lax.cond`) raises
-`gradsolve.warp.jax_field.UnsupportedRHS`, naming the offending primitive. For a stiff field
-`n_params` must be `<= dim` (the stiff kernel hands a length-`dim` param vector).
+`gradsolve.warp.jax_field.UnsupportedRHS`, naming the offending primitive. A stiff field takes
+a length-`n_params` parameter vector (its own `vecP`, as the explicit kernel already does), so
+`n_params` may exceed `dim`; the batch passed to the fused stiff engine must be exactly
+`(n, n_params)` (a mismatched width raises, nothing is padded or truncated).
 
 ### `fused`: the codegen switch on `solve` / `grad_closure`
 
@@ -347,6 +354,249 @@ iota`), with `jit`-wrapped sub-functions inlined. An RHS using anything else (e.
 `n_params` for this translation is read from the batched `params` the caller already
 passes (`params` is `(n, P)`), not from the `Problem` — the library `Problem` protocol has
 no `n_params`.
+
+---
+
+## `gradsolve.cuda.cuda_rodas5p`
+
+```python
+from gradsolve.cuda import cuda_rodas5p as cr
+
+h = cr.build(f_jax, D, P, L=0, *, device="cpu", tangents=0, sources=None, src_row=4,
+             cpu_threads=False, ...)        # -> Rodas5PHandle
+inp = cr.prepare_device(h, y0, params, *, t0, t1, rtol, atol, dt0=None, save_times=None,
+                        srctab=None, order="k", dy0=None, dparams=None, ...)   # -> dict
+out = cr.run(h, inp, *, max_steps=50000, block=128)                            # -> tuple
+res = cr.solve(h_or_problem, y0, params, *, rtol, atol, t0=None, t1=None, ...) # -> SolveResult
+```
+
+A stiff ensemble solver for a JAX right-hand side: one adaptive Rodas5P integration (order 5(4),
+eight stages) per trajectory, one trajectory per thread. `f_jax(t, y, p)` has the same
+per-trajectory signature as in the `Problem` protocol. The right-hand side, its sparse Jacobian
+and the time derivative of the right-hand side are traced from `f_jax` and written out as C; the
+linear solves use a sparse LU whose pattern is fixed when the kernel is built. Every kernel has a
+CPU build (`device="cpu"`, which needs a C++ compiler on the PATH) and a CUDA build
+(`device="cuda"`, which needs nvcc and a GPU); both are called through `jax.ffi`. The module is
+not imported by `import gradsolve.cuda`; import it by name, as above. The router does not choose
+it: use it directly. `examples/10_stiff_rodas5p.py` runs the calls below on the CPU build.
+
+**`build(f_jax, D, P, L=0, *, ...)`** compiles the kernel for a right-hand side with `D` states
+and `P` parameters (`L` is the length of an optional time table, 0 for none) and returns a handle.
+Builds are cached on the generated source and the build options, so a repeated call is cheap.
+The main keywords:
+
+| keyword | meaning |
+|---|---|
+| `device` | `"cpu"` (default) or `"cuda"` |
+| `sources` | turns on saves: a JAX function `sources(t, y, p, s) -> (NSRC,)`, evaluated at each save time with `s` one row of the `srctab` input (length `src_row`); `"copy"` is a test stub. The saves are computed from dense output, so the integration does not stop at the save times |
+| `src_row` | length of one `srctab` row (default 4) |
+| `tangents` | number `NT` of forward-sensitivity directions integrated inside the kernel (default 0: none) |
+| `controller` | step-size controller, `"gradsolve"` (default) |
+| `residual_check` | residual test of the LU safety check: `"componentwise"`, `"normwise"`, `"normwise_cheap"` or `"off"` (default: chosen from the right-hand side) |
+| `cpu_threads` | CPU build only: run the trajectories on several host threads. The results are bitwise those of the serial build. The thread count is read at call time from `GRADSOLVE_CPU_THREADS`, else `OMP_NUM_THREADS`, else 1 |
+| `precision` | `"float64"` (default) or `"float32"`; see the options added in 0.5.0 below |
+
+`build` has further keywords for tuning and diagnostics; see its docstring.
+
+**`prepare_device(h, y0, params, *, t0, t1, rtol, atol, dt0=None, ...)`** lays the inputs out for the
+kernel with JAX operations only, so it can run inside a caller's `jax.jit` (the handle and the
+keyword structure are static). `y0` is `(n, D)` and `params` is `(n, P)`, one row per trajectory.
+`t0`, `t1`, `dt0`, `rtol` and `atol` are scalars or `(n,)` arrays; `dt0` defaults to
+`(t1 - t0) / 100`. A kernel with saves also takes `save_times` (`(NSAVE,)`, or `(G, NSAVE)` for
+`G` groups of trajectories chosen by `group`, each row non-decreasing) and `srctab` (`(G, NSAVE,
+src_row)` or `(G, NSAVE * src_row)`). A kernel built with `tangents=NT` takes the seeds `dy0`
+`(NT, n, D)` and `dparams` `(NT, n, P)` (a missing seed is zero). `order="k"` (default) integrates
+the trajectories sorted by `params[:, 0]`, which balances the work; `order=None` keeps the caller's
+order. The outputs of `run` are always in the caller's order. `cr.prepare` is the same call for NumPy
+inputs, with the arrays placed on the handle's device.
+
+**`run(h, inputs, *, max_steps=50000, block=128)`** calls the kernel and returns JAX arrays on the
+device, with no host transfer. `max_steps` counts attempted steps; `block` is the CUDA block size.
+`run` can be jitted. The tuple, in this order (the entries that do not apply to the build are absent):
+
+| output | shape | present when |
+|---|---|---|
+| `yf` | `(D, n)` | always: the final state, one column per trajectory |
+| `n_acc`, `n_rej` | `(n,)` | always: accepted and rejected steps |
+| `status` | `(n,)` | always: 0 reached `t1`; 1 `max_steps` attempts exhausted; 2 step size underflow; 3 reached `t1` with a non-finite state; 4 a save time outside `[t0, t1]` |
+| `S` | `(n, NSAVE, NSRC)` | the build has `sources` |
+| `dyf` | `(NT, n, D)` | `tangents=NT`: the tangent of the final state along each direction |
+| `dS` | `(NT, n, NSAVE, NSRC)` | `tangents` and `sources` |
+| `tstatus` | `(NT, n)` | `tangents=NT`: 0 ok; 1 a tangent solve failed the residual test; 2 a non-finite tangent |
+
+**`solve(handle_or_problem, y0, params, *, rtol, atol, t0=None, t1=None, ...)`** is the host-array
+convenience call: it runs `prepare` and `run` and returns a `SolveResult` with `y_final` `(n, D)`,
+`accepted_steps`, `rejected_steps` and `status`, plus `sources` `(n, NSAVE, NSRC)` when the build
+has saves. The first argument is a handle from `build`, or a `Problem` (the kernel is then built
+from `problem.f_jax`, with `t0` and `t1` defaulting to the problem's). With `check=True` (default) a
+nonzero status raises `RuntimeError` naming the trajectories. `solve` does not return the tangent
+outputs of a `tangents=NT` build: use `prepare_device` and `run` for those.
+
+### What is differentiable
+
+- There is no reverse-mode gradient. `cuda_rodas5p` registers no `jax.grad`, `jax.jvp` or
+  `custom_vjp` rule on its calls, so differentiating through `prepare_device` and `run` with JAX
+  raises. For a reverse-mode gradient of a stiff ensemble use `rodas5p_replay` or the fused
+  `warp_rosenbrock` through `grad_closure`.
+- Forward sensitivities are computed inside the kernel when the build has `tangents=NT`. The caller
+  passes `NT` seed directions to `prepare_device`, and `run` returns the tangent of the final state
+  and of the saves along each direction. The tangents integrate the variational equations on the
+  primal solution's own steps; the tangent is not part of the step-size error norm.
+- A right-hand side that contains `custom_jvp` or `custom_vjp` calls is refused in a tangent build;
+  a build without tangents uses the primal body of such a call and warns.
+
+### Limits
+
+- If the right-hand side is only continuous in `t`, for example a table with linear interpolation,
+  the error estimate is not reliable across a kink and the step sequence near it depends on
+  rounding. The result can miss the requested tolerance, and the CPU and CUDA builds can end
+  further apart than the tolerance. When the result must meet the tolerance, stop the integration
+  at the kink times and restart from there.
+- `cpu_threads` is an option of the CPU build; asking for it with `device="cuda"` raises.
+- The kernel is for stiff problems. For a non-stiff right-hand side use the Tsit5 engines.
+
+## Options of `cuda_rodas5p` added in 0.5.0, and the one-launch modules
+
+Everything in this section is opt-in. With every option left at its default, a `cuda_rodas5p` build is the
+0.4.0 build and gives the same results. The options are keywords of `build`; the calls that read inputs
+(`prepare_device`, `run`) take the same arguments as above, except where noted. All CPU builds run on a
+laptop; the CUDA builds need nvcc and a GPU. Each option below is also described in the docstring of `build`.
+
+| keyword | default | what it does |
+|---|---|---|
+| `layout` | `"thread"` | `"warp"` runs one warp per trajectory instead of one thread. For small batches, where a GPU has fewer trajectories than threads. |
+| `warp_field` | `"matvec"` | With `layout="warp"`: how the stage field is evaluated. `"matvec"` forms J(t_i) Y_i (for tangents also J(t_i) dY_i + dJ(t_i) Y_i) and needs a right-hand side that is linear in `y`, checked at build; `"code"` runs the generated right-hand side on one lane, accepts any right-hand side and reproduces the per-thread build bit for bit on the CPU build. |
+| `precision` | `"float64"` | `"float32"` runs the whole kernel in single precision. |
+| `src_dtype` | `"float64"` | `"float32"` stores the saves `S` (and, in a tangent build, `dS`) as float32; the arithmetic stays float64. |
+| `fuse_start` | `False` | Evaluate the right-hand side, its Jacobian and its time derivative at the step start in one generated function. Forward and tangent builds. Results equal the default build bit for bit on the CPU. Useful when the right-hand side is dominated by library calls such as `exp` and `log`. |
+| `tan_check` | `"componentwise"` | Tangent builds: which tangent stage solves get a residual test. `"last"` tests stage 8 only; `"off"` tests none, so `tstatus` can no longer report a failed tangent solve (code 1). |
+| `tan_field` | `"code"` | Tangent builds: `"matvec"` forms the tangent stage field as J(t_i) dY_i + dJ(t_i) Y_i, once per distinct stage time. Needs a right-hand side linear in `y`, checked at build; differs from the default at round-off. |
+| `tan_late` | `False` | Tangent builds: each tangent direction starts at its own time (below). |
+| `tan_precision` | `"float64"` | Tangent builds: the tangent arithmetic in float32 (below). |
+| `stage_accum` | `None` | `"running"` forms the Rodas5P stage combinations incrementally: each stage reads the earlier stage vectors once, and stages 7 and 8 and the new state are built from the previous partial sum. Same terms in another order of summation, so the results differ from the default at round-off. Per-thread builds only (no `layout="warp"`). |
+| `norm_window` | `None` | Extra states in the step-error norm with a time weight (below). |
+
+### `tan_late`: per-direction start times
+
+```python
+h = cr.build(f_jax, D, P, 0, tangents=NT, tan_late=True)
+inp = cr.prepare_device(h, y0, params, t0=0.0, t1=5.0, rtol=1e-8, atol=1e-12,
+                        dy0=dy0, dparams=dparams,
+                        tan_start=jnp.array([-jnp.inf, 1.0]))     # (NT,) or (NT, n)
+```
+
+With `tan_late=True`, `prepare_device` takes `tan_start`, a conformal time per direction (shape `(NT,)` or
+`(NT, n)`; default `-inf`, which starts every direction at `t0`). On an accepted step that ends at or before its
+start time, a direction skips its tangent step and its state tangent stays zero, so `dy0` of that direction is not
+used. The saves of such steps still carry the moving-save, table and parameter terms of the source tangent. The
+primal solution (`yf`, the step counts, `S`) is bit for bit that of the build without the option; with every start
+at `-inf` the tangents are too. Use it when a sensitivity is known to vanish before some time and the tangent work
+before that time is wasted. Per-thread tangent builds only; `shared_primal` is allowed.
+
+### `tan_precision`: tangent arithmetic in float32
+
+```python
+h = cr.build(f_jax, D, P, 0, tangents=NT, tan_check="off", tan_precision="float32_dt64")
+```
+
+For per-thread tangent builds with `tan_check="off"`. The tangent arithmetic (the tangent pieces, the stage solves on a
+float32 copy of the LU factors, the dense tangent output and the source tangents) runs in float32. The primal solution,
+its LU and every input and output stay float64, so the step sequence is the float64 one. The values:
+
+- `"float64"` (default): everything in double.
+- `"float32"`: all tangent pieces in float32.
+- `"float32_dt64"`: as `"float32"`, but the time-derivative piece of the right-hand side (one call per tangent step)
+  stays in double. Use it when that piece overflows or loses range in float32, for example when the right-hand side
+  contains a factor such as a^-6 at small `a`.
+- `"mixed"`: every tangent piece in double and the rest as in `"float32"`.
+
+Expect float32 accuracy in `dyf` and `dS`; compare with the float64 build on your problem before relying on them.
+The step counts and `yf` are those of the float64 build.
+
+### `precision="float32"`: the whole kernel in single precision
+
+```python
+h = cr.build(f_jax, D, P, 0, precision="float32", tangents=NT, tan_check="off")
+```
+
+The kernel, its LU, the inputs and the outputs run in single precision (`yf`, `S` and `dS` come back as float32;
+`run` casts the prepared float64 inputs on the device). It is for work that tolerates float32 accuracy and wants the
+throughput of single precision. Tolerances tighter than float32 round-off cannot be met: the residual test of the
+LU safety check uses a float32 tolerance. Available for forward builds and, since 0.5.0, for per-thread tangent builds,
+which then need `tan_check="off"`, the default `tan_precision` (the tangent arithmetic follows the build), no
+`tan_late` and no warp layout. Refused with `record`, `replay`, `trace`, `mutate`, `shared_primal` and `src_dtype="float32"`.
+
+### `norm_window`: extra states in the error norm
+
+```python
+h = cr.build(f_jax, D, P, 0, controller="gravitax", norm_idx=[0, 1],
+             norm_window=([2, 3], 1.0, 2.0))        # (idx, T, n[, w])
+```
+
+`norm_window=(idx, T, n[, w])` adds the states `idx` (which must lie outside `norm_idx`) to the step-error norm with
+the weight 1 / (1 + (t / T)^n), where `t` is the start time of the attempt. `n = 0` is a hard cut: weight 1 before
+`T` and 0 from `T` on. The optional `w` is an `atol` weight per window state (default 1). The divisor of the norm is
+unchanged, so the states in `norm_idx` are controlled as without the window. It needs `controller="gravitax"` and an
+explicit `norm_idx`. Use it to let a state that matters at early times steer the step size, and to release it later.
+
+### `gradsolve.cuda.onelaunch`: two or three phases in one kernel launch
+
+```python
+from gradsolve.cuda import onelaunch as ol
+
+h = ol.build_onelaunch_tan(h1, h2, remap)          # h1, h2: tangent builds (see below)
+inp = h.prepare(y0, params, t0=0.0, t_switch=1.0, t_end=2.0, rtol=1e-8, atol=1e-12,
+                save_times=ts, srctab=srctab, live=live, dy0=dy0, dparams=dparams)
+out = h.run(inp)       # dict: S, dS, yf, dyf, y20, dy20, n_acc1/2, n_rej1/2, status1/2, tstatus1/2
+```
+
+Some problems change their equations at a time that depends on the trajectory: phase 1 with one system up to a
+switch time `t1 = min(t_switch, t_end)`, a map `remap` of the state, then phase 2 with a second system up to
+`t_end`. Run as separate launches, the slowest trajectory of each phase adds to the total. The one-launch builders
+compose the phase builds into one kernel in which each trajectory runs its phases back to back. The results of every
+phase equal those of the separate launches; the only difference is the round-off of `remap`, which is traced from a
+JAX function and evaluated in the kernel.
+
+| function | phases | notes |
+|---|---|---|
+| `build_onelaunch(h1, h2, remap)` | two, forward | Builds with `sources=` and `live=True`; both per-thread float64, both per-thread float32, or both `layout="warp"`. `prepare(..., t_stop2=)` ends phase 2 early. |
+| `build_onelaunch_tan(h1, h2, remap)` | two, with forward sensitivities | One thread per (trajectory, direction). Per-thread tangent builds with the same `NT`, `P`, `L`, `src_row` and number of sources, `sources=` and `live=True`; float64 primal, or both builds `precision="float32"`. `tan_precision`, `fuse_start`, `tan_check` and `lu_reciprocal` may differ between the phases; `shared_primal` and `tan_late` are not allowed. The remap is differentiated in the kernel; `prepare` takes `dt1` and `dt_end` (end-time tangents) as the separate calls do. |
+| `build_onelaunch_tan3(h1, h2, h3, remap, sel)` | three, with sensitivities | As above, plus a third build that starts from the entries `sel` of phase 2's end state and tangent (an index selection, so no remap), at `t2 = max(t1, min(t_stop2, t_end))`. Phase 3 does not run where `t2 = t_end`. `prepare` takes `t_stop2`, `srctab3` and `dsrctab3` (the save rows of phase 3). |
+
+The saves belong to the phase in which they fall: phase 1 owns `t_save <= t1`, phase 2 the next ones, and so on. Phase 2
+(and 3) does not run when a trajectory does not switch (`status2 = -1`) or when an earlier phase failed (`status2 = -2`;
+its live saves are NaN, its dead saves 0).
+
+`onelaunch.TAN_START_AFTER_SAVES` is a constant, `True`, that records the behaviour of the tangent builders when some
+saves lie before `t0`. Phase 1 then writes NaN (live saves) or 0 (dead saves) for them, as a separate launch would, and
+returns status 4. The tangent one-launch kernels continue with phase 2 after a phase-1 status of 0 **or** 4. In phase 1,
+whose save window ends at `t1`, status 4 can only mean saves before `t0`. Use it when an earlier launch of your own owns
+the early saves and the one launch starts after them. It is not a switch.
+
+The builders take `extra_flags` (appended to the nvcc command, ignored on the CPU) and `fmad` as `cuda_rodas5p.build`
+does, and cache on the generated source. They give forward sensitivities only, as `cuda_rodas5p` does; there is no reverse mode.
+
+### `gradsolve.cuda.parlaunch`: several warp builds in one launch
+
+```python
+from gradsolve.cuda import parlaunch as pl
+
+hp = pl.build_parallel([h_a, h_b])      # builds with layout="warp", float64, forward, no saves, same P and L
+```
+
+`build_parallel(hs)` runs K warp builds on K disjoint sets of trajectories in one launch, so that the slowest
+trajectory of each set overlaps the others instead of adding to them. Warp `w` takes trajectory `w - off[k]` of build
+`k`. `hp.run([inputs_a, inputs_b])` takes one `prepare_device` dictionary per build, and every trajectory's state, step
+counts and status equal those of its build's own launch. `build_chain(hs)` composes the same kind of builds as
+consecutive phases of one trajectory: phase `k` runs where `act[k, node]`, the state is handed on by an in-kernel gather
+(`ChainHandle.gather_table`), and each phase ends at `t1 = min(max(rule[k, node], t (1 + 1e-9)), tend)` with the first
+step `dt0` taken from the previous phase's mean step. Its `run` takes the inputs of all phases as arrays (see its
+docstring). Both are opt-in modules; nothing in `cuda_rodas5p` changes when they are not used.
+
+### Per-call overhead
+
+Outside a trace, `run()` and `prepare_device()` execute as one cached compiled function each instead of many small XLA
+calls. The outputs are bit for bit those of the previous path; there is nothing to enable.
 
 ---
 
@@ -486,5 +736,5 @@ python examples/00_standalone.py   # your own RHS, no extra dependencies: forwar
 python examples/03_engine_routing.py  # inspect choose_engine's routing table across (dim, stiff, grad)
 ```
 
-The full set of tutorials (`examples/00`–`09`) build on the same two entry points against a range
+The full set of tutorials (`examples/00`–`10`) build on the same two entry points against a range
 of registered problems and the fused reverse path; `examples/README.md` is the full index.
