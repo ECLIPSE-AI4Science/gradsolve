@@ -86,7 +86,6 @@ def _np(x):
 def _chain(h1, h2, d, y20_own):
     """The two-launch chain: launch 1 to t1 on every save, the JAX remap, launch 2 from y20_own (the one launch's own
     remap) where the trajectory switches; merge rule t_save <= t1 from launch 1."""
-    n = d["n"]
     t1 = np.minimum(d["tsw"], d["t_end"])
     common = dict(rtol=d["rtol"], atol=d["atol"], tab=jnp.asarray(d["tab"]), group=jnp.asarray(d["group"]),
                   save_times=jnp.asarray(d["tsave"]), srctab=jnp.asarray(d["srctab"]), live=jnp.asarray(d["live"]))

@@ -47,12 +47,6 @@ import functools
 import numpy as np
 import warp as wp
 
-from gradsolve.solvers.vern7_step import (  # Verner 7(6) tableau, shared with the JAX Vern7 lane
-    VERN7_A as _V7A,
-    VERN7_B as _V7B,
-    VERN7_C as _V7C,
-    VERN7_E as _V7E,
-)
 from gradsolve.solvers.tsit5_step import (  # tableau shared with the JAX solvers
     _A21,
     _A31,
@@ -83,6 +77,18 @@ from gradsolve.solvers.tsit5_step import (  # tableau shared with the JAX solver
     _E5,
     _E6,
     _E7,
+)
+from gradsolve.solvers.vern7_step import (  # Verner 7(6) tableau, shared with the JAX Vern7 lane
+    VERN7_A as _V7A,
+)
+from gradsolve.solvers.vern7_step import (
+    VERN7_B as _V7B,
+)
+from gradsolve.solvers.vern7_step import (
+    VERN7_C as _V7C,
+)
+from gradsolve.solvers.vern7_step import (
+    VERN7_E as _V7E,
 )
 
 # Not essential — the kernel's only loop is the dynamic-trip-count max_steps loop, never

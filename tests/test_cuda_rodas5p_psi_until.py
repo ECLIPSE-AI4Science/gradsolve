@@ -21,9 +21,10 @@ import gradsolve  # noqa: F401  (float64)
 from gradsolve.cuda import _lanes
 from gradsolve.cuda import _rodas5p_codegen as cg
 from gradsolve.cuda import cuda_rodas5p as C
-from tests._rodas5p_helpers import NT, _CXX, _ROBER_K, _robertson  # noqa: F401
+from tests._rodas5p_helpers import _CXX, _ROBER_K, NT, _robertson  # noqa: F401
 from tests.test_cuda_rodas5p_tangent_threads import _equal
-from tests.test_cuda_rodas5p_trace import KW as TRACE_KW, SROW, TS, LIVE, _attempts, _case, _run
+from tests.test_cuda_rodas5p_trace import KW as TRACE_KW
+from tests.test_cuda_rodas5p_trace import SROW, TS, _attempts, _case, _run
 
 pytestmark = pytest.mark.skipif(_CXX is None, reason="no host C++ compiler on PATH")
 

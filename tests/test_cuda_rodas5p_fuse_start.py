@@ -22,8 +22,8 @@ import gradsolve  # noqa: F401  (float64)
 if shutil.which("c++") is None and shutil.which("clang++") is None and shutil.which("g++") is None:
     pytest.skip("no host C++ compiler for the CPU build", allow_module_level=True)
 
-from gradsolve.cuda import cuda_rodas5p as C  # noqa: E402
 from gradsolve.cuda import _rodas5p_codegen as _cg  # noqa: E402
+from gradsolve.cuda import cuda_rodas5p as C  # noqa: E402
 from tests.test_cuda_rodas5p_step import PROBLEMS  # noqa: E402
 
 FIELDS = ("y_final", "accepted_steps", "rejected_steps", "status")

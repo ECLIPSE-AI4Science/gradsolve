@@ -32,7 +32,6 @@ from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
-
 import numpy as np
 
 from gradsolve.base import SolveResult
@@ -609,8 +608,10 @@ def prepare_device(h: Rodas5PHandle, y0, params, *, t0, t1, rtol, atol, dt0=None
     argsort on params[:, 0]; None or "cosmo" the caller's order; or a permutation array).
 
     Called outside a trace (and without debug), the whole assembly runs as one cached executable per handle
-    and argument structure instead of some twenty eager operations (per-call overhead); the same
-    operations, so the arrays are bitwise those of the eager assembly.
+    and argument structure instead of some twenty eager operations (per-call overhead). The same
+    operations: the arrays are bitwise those of the eager assembly, except the default
+    ``dt0 = (t1 - t0) / 100``, which XLA may compile as a multiplication by the reciprocal (within
+    1 ULP of the eager division).
 
     ``tan_start`` (builds with ``tan_late=True`` only): each direction's start time, (NT,) or (NT, n); see :func:`build`."""
     kw = dict(t0=t0, t1=t1, rtol=rtol, atol=atol, dt0=dt0, tab=tab, group=group, save_times=save_times,
@@ -945,7 +946,6 @@ def _tangent_inputs(h, n, out, dy0, dparams, dtab, dsrctab, dtau0, dsave_times, 
     Per trajectory dy0[NT, D, n], dp[NT, Pw, n], dt1[NT, n]; interleaved per group
     dtab[G, Lw, NT], dtsave[G, NSAVE, NT], dsrctab[G, NSAVE * NSROW, NT]."""
     f64, NT = jnp.float64, h.nt
-    Pw = max(h.P, 1)
 
     def per_traj(x, width, name):
         if x is None:
@@ -1025,10 +1025,12 @@ def _run_tan(h, inputs, inv, max_steps, block, raw, max_rec=0):   # h: a _RunSpe
         i = 4
         extra = ()
         if saves:
-            S = out[i]; i += 1
+            S = out[i]
+            i += 1
             extra = (S,)
         if stats:
-            cnt, tf = out[i], out[i + 1]; i += 2
+            cnt, tf = out[i], out[i + 1]
+            i += 2
             if inv is not None:
                 cnt, tf = cnt[:, inv], tf[inv]
             extra = extra + (cnt.T, tf)
@@ -1036,10 +1038,13 @@ def _run_tan(h, inputs, inv, max_steps, block, raw, max_rec=0):   # h: a _RunSpe
             yf, na, nr, st = yf[:, inv], na[inv], nr[inv], st[inv]
         if not h.nt:                     # a forward build with a live mask
             return (yf, na, nr, st) + extra
-        dyf = out[i]; i += 1
+        dyf = out[i]
+        i += 1
         if saves:
-            dS = out[i]; i += 1
-        tst = out[i]; i += 1
+            dS = out[i]
+            i += 1
+        tst = out[i]
+        i += 1
         rec = tuple(out[i:])             # record builds: rt, rh, rtn [MAXREC, n] (, sstep)
         if inv is not None:
             dyf, tst = dyf[:, :, inv], tst[:, inv]

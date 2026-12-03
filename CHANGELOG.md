@@ -38,7 +38,10 @@ not published on their own; their entries below are part of this release, which 
 - `gradsolve.cuda.parlaunch` (`build_parallel`, `build_chain`): K warp builds in one launch, either side by side on
   disjoint trajectory sets or chained as consecutive phases with an in-kernel hand-off of the state.
 - `run()` and `prepare_device()` of `cuda_rodas5p` outside a trace now execute as one cached compiled function
-  each, removing about twenty small XLA calls per call; the outputs are bitwise those of the previous path.
+  each, removing about twenty small XLA calls per call. `run()` returns bitwise the outputs of the previous path for
+  the same inputs. In `prepare_device()` the default `dt0 = (t1 - t0) / 100` can differ from the previous path by 1 ULP
+  (XLA may compile the division as a multiplication by the reciprocal); solutions started from it then differ at
+  round-off level (up to about 1e-12 relative in the tests). Every other prepared array is bitwise unchanged.
 - `build_onelaunch_tan` and `build_onelaunch_tan3` in `gradsolve.cuda.onelaunch`: the one-launch composition for per-thread
   tangent builds. Each thread carries one tangent direction through phase 1, the remap and its derivative (traced to
   C), phase 2, and, for `build_onelaunch_tan3`, a third phase started from a selection of phase 2's end state and

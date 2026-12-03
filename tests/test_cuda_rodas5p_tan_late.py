@@ -150,7 +150,9 @@ def test_tan_precision_float32_primal_bitwise_tangents_close(late, prec):
     assert "typedef float treal" in h.gen.source and "lu_solve_t(" in h.gen.source
     assert ("const treal _v" in h.gen.source) == (prec != "mixed")      # mixed: the tangent pieces compute in double
     if prec == "float32_dt64" and "HD inline void dfdt_dot(" in h.gen.source:   # the time-derivative piece stays double
-        s = h.gen.source; i = s.index("HD inline void dfdt_dot("); j = s.index("\n}\n", i)
+        s = h.gen.source
+        i = s.index("HD inline void dfdt_dot(")
+        j = s.index("\n}\n", i)
         assert "const treal _v" not in s[i:j]
     o = _run(h, c, **ex)
     _same(o, ref, idx=(0, 1, 2, 3, 4, 7))                       # y, counts, status, S, tangent status

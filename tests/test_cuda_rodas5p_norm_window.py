@@ -10,15 +10,16 @@
 """
 from __future__ import annotations
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
-import jax.numpy as jnp
 
 import gradsolve  # noqa: F401  (float64)
 from gradsolve.cuda import _rodas5p_codegen as cg
 from gradsolve.cuda import cuda_rodas5p as C
-from tests._rodas5p_helpers import NT, _CXX, _ROBER_K, _robertson  # noqa: F401
-from tests.test_cuda_rodas5p_trace import KW as TRACE_KW, _attempts, _case, _run
+from tests._rodas5p_helpers import _CXX, _ROBER_K, NT, _robertson  # noqa: F401
+from tests.test_cuda_rodas5p_trace import KW as TRACE_KW
+from tests.test_cuda_rodas5p_trace import _attempts, _case, _run
 
 pytestmark = pytest.mark.skipif(_CXX is None, reason="no host C++ compiler on PATH")
 
@@ -119,7 +120,9 @@ def test_norm_matches_transcription(win, T_psi):
 
 def test_window_changes_steps_and_runs_forward_and_warp():
     win = ((5,), 3.0, 8.0)
-    y0 = np.tile(np.linspace(0.5, 1.2, 8), (4, 1)); p = np.tile([0.7, 0.3], (4, 1)); tab = np.array([[0.2, 0.1, 0.0, 0.0]])
+    y0 = np.tile(np.linspace(0.5, 1.2, 8), (4, 1))
+    p = np.tile([0.7, 0.3], (4, 1))
+    tab = np.array([[0.2, 0.1, 0.0, 0.0]])
     kw = dict(t0=0.0, t1=np.full(4, 10.0), rtol=1e-6, atol=1e-10, tab=tab)
     for extra in (dict(), dict(layout="warp", warp_field="code")):
         b = dict(_BASE8, psi_until=5.0, **extra)

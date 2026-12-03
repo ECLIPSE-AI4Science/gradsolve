@@ -37,7 +37,11 @@ try:
     import warp as wp
 
     from gradsolve.warp._warp_rosenbrock import (
-        _field_entry, _precision_types, field_nparams, param_type)
+        _field_entry,
+        _precision_types,
+        field_nparams,
+        param_type,
+    )
 
     # Disable FMA contraction (-ffp-contract=fast, Warp's default fuse_fp=True). The fixed-step
     # replay of an AGGRESSIVE adaptive stiff mesh amplifies per-step perturbations (~1.12x/step

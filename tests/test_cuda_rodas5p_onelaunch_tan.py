@@ -1,9 +1,9 @@
 """gradsolve.cuda.onelaunch tangent one launch (build_onelaunch_tan): per (trajectory, direction) phase 1, the remap and its
 jvp, phase 2 in one kernel, against the two-launch chain (prepare_device + run per phase, the remap and jvp in JAX) on CPU builds."""
-import numpy as np
-import pytest
 import jax
 import jax.numpy as jnp
+import numpy as np
+import pytest
 
 import gradsolve  # noqa: F401  (float64)
 from gradsolve.cuda import cuda_rodas5p as C
@@ -69,7 +69,6 @@ def _case(seed=3, n=7, G=2, NS=8):
 
 def _chain(h1, h2, c):
     """The two launches as GRAVITAX's TwoLaunch runs them, the remap and its jvp in JAX between them."""
-    n = c["y0"].shape[0]
     t1 = np.minimum(c["tsw"], c["tend"])
     in1 = C.prepare_device(h1, c["y0"], c["p"], t0=c["t0"], t1=t1, rtol=c["rtol"], atol=c["atol"], tab=c["tab"], group=c["group"],
                            save_times=c["ts"], srctab=c["srctab"], live=c["live"], dy0=c["dy0"], dparams=c["dp"], dtab=c["dtab"],

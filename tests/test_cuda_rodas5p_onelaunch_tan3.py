@@ -8,12 +8,11 @@ except phase 2's start condition."""
 import importlib.util
 import os
 import subprocess
-import sys
 
-import numpy as np
-import pytest
 import jax
 import jax.numpy as jnp
+import numpy as np
+import pytest
 
 import gradsolve  # noqa: F401  (float64)
 from gradsolve.cuda import cuda_rodas5p as C

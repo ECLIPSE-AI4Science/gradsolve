@@ -198,8 +198,11 @@ def test_tangent_ds_float32_storage():
     pp = np.stack([rng.uniform(2.0, 20.0, n), rng.uniform(0.5, 1.5, n), rng.uniform(0.5, 1.5, n)], 1)
     ts = np.concatenate([[0.0], np.linspace(0.05, 2.0, NS - 1)])[None, :]
     st = np.stack([np.linspace(1.0, 2.0, NS), np.linspace(-1.0, 1.0, NS)], 1).reshape(1, -1)
-    dp = np.zeros((nt, n, 3)); dp[0, :, 0] = 1.0; dp[1, :, 1] = 1.0
-    dtab = np.zeros((nt, 1, 2)); dtab[2, 0, 0] = 1.0
+    dp = np.zeros((nt, n, 3))
+    dp[0, :, 0] = 1.0
+    dp[1, :, 1] = 1.0
+    dtab = np.zeros((nt, 1, 2))
+    dtab[2, 0, 0] = 1.0
     out = {}
     for sd in ("float64", "float32"):
         h = C.build(lin_tab, DW, 3, 2, sources=_srcw, src_row=2, device="cpu", controller="gravitax",

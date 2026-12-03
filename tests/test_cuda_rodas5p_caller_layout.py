@@ -82,7 +82,8 @@ def _run_tan_before(h, inputs, inv, max_steps, block, raw, max_rec=0):
     i = 4
     extra = ()
     if saves:
-        S = out[i]; i += 1
+        S = out[i]
+        i += 1
         if inv is not None:
             S = S[:, inv]
         if not raw:
@@ -90,7 +91,8 @@ def _run_tan_before(h, inputs, inv, max_steps, block, raw, max_rec=0):
             S = jnp.transpose(jnp.reshape(S, (nsave, h.nsrc, n)), (2, 0, 1))
         extra = (S,)
     if stats:
-        cnt, tf = out[i], out[i + 1]; i += 2
+        cnt, tf = out[i], out[i + 1]
+        i += 2
         if inv is not None:
             cnt, tf = cnt[:, inv], tf[inv]
         extra = extra + (cnt.T, tf)
@@ -98,10 +100,13 @@ def _run_tan_before(h, inputs, inv, max_steps, block, raw, max_rec=0):
         yf, na, nr, st = yf[:, inv], na[inv], nr[inv], st[inv]
     if not h.nt:
         return (yf, na, nr, st) + extra
-    dyf = out[i]; i += 1
+    dyf = out[i]
+    i += 1
     if saves:
-        dS = out[i]; i += 1
-    tst = out[i]; i += 1
+        dS = out[i]
+        i += 1
+    tst = out[i]
+    i += 1
     rec = tuple(out[i:])
     if inv is not None:
         dyf, tst = dyf[:, :, inv], tst[:, inv]

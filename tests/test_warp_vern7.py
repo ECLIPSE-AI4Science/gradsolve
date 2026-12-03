@@ -29,7 +29,6 @@ import jax  # noqa: E402 (after importorskip)
 import jax.numpy as jnp  # noqa: E402
 
 import gradsolve  # noqa: E402
-import gradsolve.api as api  # noqa: E402
 from gradsolve.dispatch import DECISION_MAP, choose_engine  # noqa: E402
 from gradsolve.solvers.method import record_adaptive  # noqa: E402
 from gradsolve.solvers.vern7_replay import replay_vern7_jax  # noqa: E402

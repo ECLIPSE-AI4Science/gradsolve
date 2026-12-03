@@ -1,7 +1,7 @@
 """gradsolve.cuda.parlaunch: K warp builds in one launch equal each build's own launch (CPU builds, host emulation)."""
+import jax.numpy as jnp
 import numpy as np
 import pytest
-import jax.numpy as jnp
 
 import gradsolve  # noqa: F401  (float64)
 from gradsolve.cuda import cuda_rodas5p as C
@@ -93,9 +93,9 @@ def _chain_reference(hs, y0, p, t0, tend, dt0, rtol, atol, tab, group, node, act
         if not lanes.size:
             continue
         rows = []
-        for l in lanes:
-            src = y0[:, l] if last[l] < 0 else state[l]
-            g = idx[(int(last[l]), k)]
+        for lane in lanes:
+            src = y0[:, lane] if last[lane] < 0 else state[lane]
+            g = idx[(int(last[lane]), k)]
             rows.append(np.where(g >= 0, np.append(src, 0.0)[np.where(g >= 0, g, -1)], 0.0))
         yin = np.stack(rows)
         tk0 = tcur[lanes]
@@ -103,8 +103,8 @@ def _chain_reference(hs, y0, p, t0, tend, dt0, rtol, atol, tab, group, node, act
         inp = C.prepare_device(h, yin, p[:, lanes].T, t0=tk0, t1=tk1, rtol=rtol[lanes], atol=atol[lanes], dt0=dtc[lanes], tab=tab,
                                group=group[lanes], order="k")
         yf, na, nr, st = (np.asarray(x) for x in C.run(h, inp, max_steps=5000, block=32))
-        for i, l in enumerate(lanes):
-            state[l] = yf[:, i]
+        for i, lane in enumerate(lanes):
+            state[lane] = yf[:, i]
         dtc[lanes] = np.asarray((jnp.asarray(tk1) - jnp.asarray(tk0)) / jnp.maximum(jnp.asarray(na), 1))
         tcur[lanes] = tk1
         last[lanes] = k
@@ -140,10 +140,10 @@ def test_chain_equals_phase_by_phase(use_tmap):
     yl, cnt = np.asarray(yl), np.asarray(cnt)
     state, last, cref = _chain_reference(hs, y0, p, t0, tend, dt0, rtol, atol, tab, group, node, act, rule, idx)
     assert np.array_equal(cnt, cref)
-    for l in range(n):
-        d = state[l].size
-        assert np.array_equal(yl[:d, l], state[l]), (l, yl[:d, l], state[l])
-        assert np.all(np.isnan(yl[d:, l]))
+    for lane in range(n):
+        d = state[lane].size
+        assert np.array_equal(yl[:d, lane], state[lane]), (lane, yl[:d, lane], state[lane])
+        assert np.all(np.isnan(yl[d:, lane]))
     assert cnt[0].sum() > 0 and cnt[3].sum() > 0 and cnt[6].sum() > 0
 
 

@@ -10,7 +10,7 @@ import pytest
 
 import gradsolve  # noqa: F401  (float64)
 from gradsolve.cuda import cuda_rodas5p as C
-from tests.test_cuda_rodas5p_tan_late import _lin, _src, _GRAVITAX, D, _case, _run
+from tests.test_cuda_rodas5p_tan_late import _GRAVITAX, D, _case, _lin, _run, _src
 
 pytestmark = pytest.mark.skipif(not (shutil.which("c++") or shutil.which("clang++") or shutil.which("g++")),
                                 reason="no host C++ compiler on PATH")

@@ -1,8 +1,10 @@
 """Per-call overhead removal in cuda_rodas5p: run() and prepare_device() called outside a trace run as one
-cached executable each instead of tens of eager operations. CPU builds: every output is bitwise equal to the eager
-path (run's body called directly, prepare_device's eager assembly), for forward, saves, live-mask and tangent builds,
-with and without the order= permutation; the executables are cached (no re-trace on the second call); calls inside a
-caller's jit, oracle (record) builds and debug=True keep the eager path.
+cached executable each instead of tens of eager operations. CPU builds, for forward, saves, live-mask and tangent
+builds, with and without the order= permutation: run()'s outputs are bitwise equal to its eager body on the same
+inputs; prepare_device's arrays are bitwise those of its eager assembly, except the default dt0 = (t1 - t0) / 100,
+which XLA may compile as a multiplication by the reciprocal (within 1 ULP of the eager division; jax 0.12.1 does this
+on 7 of the 40 values here). The executables are cached (no re-trace on the second call); calls inside a caller's
+jit, oracle (record) builds and debug=True keep the eager path.
 """
 from __future__ import annotations
 
@@ -67,17 +69,25 @@ def _same(a, b):
         assert x.dtype == y.dtype and x.shape == y.shape and np.array_equal(x, y, equal_nan=True)
 
 
+def _same_prepared(inp, ref):
+    """Bitwise, except the default dt0 (the assembly's only arithmetic), which may be 1 ULP from the eager division."""
+    assert set(inp) == set(ref)
+    _same([inp[k] for k in sorted(inp) if k != "dt0"], [ref[k] for k in sorted(ref) if k != "dt0"])
+    x, y = np.asarray(inp["dt0"]), np.asarray(ref["dt0"])
+    assert x.dtype == y.dtype and x.shape == y.shape
+    assert np.all((x == y) | (np.abs(x - y) <= np.spacing(np.maximum(np.abs(x), np.abs(y)))))
+
+
 @pytest.mark.parametrize("name", list(BUILDS))
 @pytest.mark.parametrize("order", ["k", None])
-def test_run_and_prepare_bitwise_equal_to_the_eager_path(handles, name, order):
+def test_run_and_prepare_equal_to_the_eager_path(handles, name, order):
     h = handles[name]
     y0, p, kw = _inputs(name)
     inp = C.prepare_device(h, y0, p, order=order, **kw)
     ref = C._prepare_device_body(h, y0, p, order=order, **kw)
-    assert set(inp) == set(ref)
-    _same([inp[k] for k in sorted(inp)], [ref[k] for k in sorted(ref)])
+    _same_prepared(inp, ref)
     s = C._run_spec(h)
-    eager = C._run_body(s, ref, 20000, 32, False, 20000)
+    eager = C._run_body(s, inp, 20000, 32, False, 20000)
     out = C.run(h, inp, max_steps=20000, block=32)
     assert np.all(np.asarray(out[3]) == 0) and int(np.asarray(out[1]).min()) > 3
     _same(out, eager)
@@ -97,6 +107,6 @@ def test_traced_and_debug_calls_keep_the_eager_path(handles):
     traced = jax.jit(lambda a, b, t0, t1, rt, at, g, ts, st: C.prepare_device(
         h, a, b, t0=t0, t1=t1, rtol=rt, atol=at, group=g, save_times=ts, srctab=st))(
         y0, p, kw["t0"], kw["t1"], kw["rtol"], kw["atol"], kw["group"], kw["save_times"], kw["srctab"])
-    _same([traced[k] for k in sorted(traced)], [ref[k] for k in sorted(ref)])
+    _same_prepared(traced, ref)
     with pytest.raises(ValueError, match="group indices"):
         C.prepare_device(h, y0, p, debug=True, **dict(kw, group=np.full(N, G, np.int32)))
