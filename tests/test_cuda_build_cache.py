@@ -38,7 +38,11 @@ def cache(tmp_path, monkeypatch):
     monkeypatch.setenv("GRADSOLVE_CUDA_CACHE", str(tmp_path))
     monkeypatch.delenv("GRADSOLVE_VERBOSE", raising=False)
     monkeypatch.setattr(_build, "_check_cuda_jax_match", lambda: None)
-    return tmp_path
+    _build._host_is_gcc.cache_clear()
+    yield tmp_path
+    # The fake compiler also answers the GCC probe (no __GNUC__), and _host_is_gcc is cached for
+    # the process: clear it, or every later CPU build in this process drops -fno-gnu-unique.
+    _build._host_is_gcc.cache_clear()
 
 
 def test_cuda_build_is_quiet_by_default(cache, monkeypatch, capsys):
