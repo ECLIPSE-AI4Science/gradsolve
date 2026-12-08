@@ -398,6 +398,11 @@ The main keywords:
 
 `build` has further keywords for tuning and diagnostics; see its docstring.
 
+Compiled libraries are kept in `GRADSOLVE_CUDA_CACHE` (default `~/.cache/gradsolve_cuda`). Several processes may
+share one cache directory and build the same kernel at the same time. Builds print nothing; the compiler report of a
+CUDA build (registers and spills per kernel) is kept in a `.buildlog` file next to the library and is also printed
+when `GRADSOLVE_VERBOSE=1`.
+
 **`prepare_device(h, y0, params, *, t0, t1, rtol, atol, dt0=None, ...)`** lays the inputs out for the
 kernel with JAX operations only, so it can run inside a caller's `jax.jit` (the handle and the
 keyword structure are static). `y0` is `(n, D)` and `params` is `(n, P)`, one row per trajectory.

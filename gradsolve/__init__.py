@@ -22,7 +22,7 @@ try:
 except Exception:  # pragma: no cover - jax is a required dependency, always importable
     pass
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 # Routed public API (imported last: api.py pulls in the engine roster, which needs x64 set).
 from gradsolve.api import grad_closure, solve  # noqa: E402

@@ -16,6 +16,7 @@ import hashlib
 import os
 import shutil
 import subprocess
+import uuid
 from pathlib import Path
 
 import jax
@@ -38,6 +39,43 @@ def _cache_dir() -> Path:
     return d
 
 
+def _verbose() -> bool:
+    """True when GRADSOLVE_VERBOSE is set to anything but empty, 0 or false: the compiler report of
+    each CUDA build (registers, spills) is then printed. Otherwise builds are quiet; the report is
+    always kept in the .buildlog file next to the library."""
+    return os.environ.get("GRADSOLVE_VERBOSE", "").strip().lower() not in ("", "0", "false")
+
+
+def _private_tmp(path: Path) -> Path:
+    """A name next to path that no other process or call uses. The compiler writes there and
+    os.replace then moves the finished file into place in one step, so processes that share one
+    cache directory never read a half-written file nor move each other's output."""
+    return path.with_name(f"{path.name}.{os.getpid()}.{uuid.uuid4().hex[:12]}.tmp")
+
+
+def _write_atomic(path: Path, text: str) -> None:
+    """Write text to path through a private temporary file and one rename."""
+    tmp = _private_tmp(path)
+    try:
+        tmp.write_text(text)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _run_to(cmd_without_output: list, out: Path, **kw) -> subprocess.CompletedProcess:
+    """Run a compiler command whose output goes to a private temporary file, then move that file
+    to out. On a non-zero exit the temporary file is removed and out is not touched."""
+    tmp = _private_tmp(out)
+    try:
+        proc = subprocess.run(cmd_without_output + ["-o", str(tmp)], **kw)
+        if proc.returncode == 0:
+            os.replace(tmp, out)
+        return proc
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _compile_cpu(src: str, tag: str) -> str:
     """Compile one FFI-handler ``.cu`` source (host target, ``-DGRADSOLVE_FFI``) into a
     shared lib. Shared by the Tsit5 and Rosenbrock23 lanes — ``tag`` names the cache file,
@@ -51,11 +89,11 @@ def _compile_cpu(src: str, tag: str) -> str:
     cpp = d / f"{tag}_cpu_{key}.cpp"
     so = d / f"lib_{tag}_cpu_{key}.so"
     if not so.exists():
-        cpp.write_text(src)
-        subprocess.run(
+        _write_atomic(cpp, src)
+        _run_to(
             [cc, "-O3", "-ffp-contract=off", "-std=c++17", "-fPIC", "-shared",
              "-DGRADSOLVE_FFI", "-Wno-unknown-pragmas", f"-I{inc}",
-             "-x", "c++", str(cpp), "-o", str(so)],
+             "-x", "c++", str(cpp)], so,
             check=True, capture_output=True, text=True)
     return str(so)
 
@@ -115,21 +153,19 @@ def _compile_cuda(src: str, tag: str, sm: str) -> str:
     cu = d / f"{tag}_cuda_{key}.cu"
     so = d / f"lib_{tag}_cuda_{key}.so"
     if not so.exists():
-        cu.write_text(src)
-        proc = subprocess.run(
+        _write_atomic(cu, src)
+        proc = _run_to(
             ["nvcc", "-O3", "--shared", "-Xcompiler", "-fPIC", "-std=c++17",
              "-DGRADSOLVE_FFI", "--fmad=true", "-Xptxas", "-v",
              "-gencode", f"arch=compute_{sm},code=sm_{sm}",
-             f"-I{inc}", str(cu), "-o", str(so)],
+             f"-I{inc}", str(cu)], so,
             check=True, capture_output=True, text=True)
-        # -Xptxas -v prints "Used N registers" + spill store/load bytes per kernel to
-        # stderr; capture_output=True would otherwise swallow it on a successful build.
-        # Persist it next to the .so and echo it so the user can read the D=8
-        # register pressure (HIRES spill risk). --fmad=true is nvcc's -O3 default made
-        # explicit here — no numerics change.
-        log = d / f"lib_{tag}_cuda_{key}.buildlog"
-        log.write_text(proc.stdout + proc.stderr)
-        print(f"[nvcc -Xptxas -v] {tag} (sm_{sm}):\n{proc.stderr}", flush=True)
+        # -Xptxas -v writes "Used N registers" and the spill store/load bytes per kernel to
+        # stderr. The report is kept next to the .so and printed only when GRADSOLVE_VERBOSE
+        # is set. --fmad=true is nvcc's -O3 default made explicit (no numerical change).
+        _write_atomic(d / f"lib_{tag}_cuda_{key}.buildlog", proc.stdout + proc.stderr)
+        if _verbose():
+            print(f"[nvcc -Xptxas -v] {tag} (sm_{sm}):\n{proc.stderr}", flush=True)
     return str(so)
 
 
@@ -221,16 +257,15 @@ def compile_rodas5p(src: str, tag: str, device: str = "cpu", sm: str | None = No
     if so.exists():
         log = logf.read_text() if logf.exists() else ""
         return dict(so=str(so), cmd=cmd, compile_s=None, log=log, cached=True)
-    srcf.write_text(src)
-    full = cmd + (["-x", "c++"] if device == "cpu" else []) + [str(srcf), "-o", str(so) + ".tmp"]
+    _write_atomic(srcf, src)
+    full = cmd + (["-x", "c++"] if device == "cpu" else []) + [str(srcf)]
     t0 = time.perf_counter()
-    proc = subprocess.run(full, capture_output=True, text=True)
+    proc = _run_to(full, so, capture_output=True, text=True)
     dt = time.perf_counter() - t0
     log = proc.stdout + proc.stderr
-    logf.write_text(f"# {' '.join(full)}\n# compile_s {dt:.3f}\n{log}")
+    _write_atomic(logf, f"# {' '.join(full + ['-o', str(so)])}\n# compile_s {dt:.3f}\n{log}")
     if proc.returncode != 0:
         raise RuntimeError(f"cuda_rodas5p {device} compile failed ({srcf}):\n{log[-4000:]}")
-    os.replace(str(so) + ".tmp", so)
-    if device != "cpu":
+    if device != "cpu" and _verbose():
         print(f"[nvcc -Xptxas -v] r5p_{tag} (sm_{sm}, {dt:.1f} s):\n{proc.stderr}", flush=True)
     return dict(so=str(so), cmd=cmd, compile_s=dt, log=log, cached=False)

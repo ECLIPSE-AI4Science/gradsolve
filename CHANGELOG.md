@@ -7,6 +7,17 @@ follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres
 This file records user-facing library changes per release. Releases before 0.2.1 predate the
 public repository; their entries are kept for reference.
 
+## [0.5.1] - 2026-12-04
+
+### Changed
+- Kernel builds are quiet: the compiler report of a CUDA build is kept in the `.buildlog` file next to the library and
+  printed only when `GRADSOLVE_VERBOSE=1`.
+
+### Fixed
+- Several processes building the same kernel into one `GRADSOLVE_CUDA_CACHE` directory at the same time no longer fail:
+  each build writes to its own temporary file and moves it into place in one step, and a failed build leaves no file
+  behind.
+
 ## [0.5.0] - 2026-12-03
 
 Everything below is opt-in: with every new option left at its default, a `cuda_rodas5p` build gives the same
