@@ -7,6 +7,21 @@ follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres
 This file records user-facing library changes per release. Releases before 0.2.1 predate the
 public repository; their entries are kept for reference.
 
+## [0.6.0] - 2026-12-11
+
+### Added
+- `gradsolve.solvers.rodas5p_saveat.rodas5p_solve_saveat`: adaptive Rodas5P with output at given save times that runs
+  inside `jit`, `vmap` and forward-mode derivatives (start time, save times, parameters and tolerances may be traced),
+  with the step-size controller of the `rodas5p_replay` recorder, a reduced output per save time (`save_fn`) and the step
+  hooks below. Forward-mode derivatives are those of the solution on the accepted steps (step sizes held fixed).
+- `gradsolve.solvers.rodas5p_step.rodas5p_stages_and_error(..., jac=None, solve_w=None)`: one Rodas5P step returning the
+  new state, the error estimate and the continuous-extension coefficients from one evaluation of the stages; `jac`
+  replaces the automatic Jacobian, `solve_w` the linear solver (`lu_solve_w`: one LU factorization per step).
+
+### Fixed
+- `solve` and `grad_closure` route a problem without a built-in field to the other engines when Warp is not installed
+  (the fused-kernel field lookup returns no field instead of raising).
+
 ## [0.5.1] - 2026-12-04
 
 ### Changed

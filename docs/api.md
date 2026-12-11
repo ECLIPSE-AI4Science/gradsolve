@@ -460,6 +460,38 @@ outputs of a `tangents=NT` build: use `prepare_device` and `run` for those.
 - `cpu_threads` is an option of the CPU build; asking for it with `device="cuda"` raises.
 - The kernel is for stiff problems. For a non-stiff right-hand side use the Tsit5 engines.
 
+## `gradsolve.solvers.rodas5p_saveat.rodas5p_solve_saveat`
+
+```python
+from gradsolve.solvers.rodas5p_saveat import rodas5p_solve_saveat
+
+r = rodas5p_solve_saveat(f, t0, y0, ts, p, rtol=1e-6, atol=1e-10)
+r.ys            # the solution at the save times ts, shape (len(ts), D)
+r.n_accepted, r.n_rejected, r.status   # status 0: reached ts[-1]; 1: max_steps used first; 2: step size underflow
+```
+
+One trajectory of adaptive Rodas5P in a `lax.while_loop`, with the solution written at the save times from Rodas5P's
+order-4 continuous extension. Every input may be traced, so the call runs inside `jit`, under `vmap` (each lane with its
+own start time, parameters and tolerances) and under `jax.jvp` / `jax.jacfwd`. The derivatives are those of the solution
+on the accepted steps, with the step sizes held fixed, as in the record-and-replay engines. `jax.grad` does not pass through the loop: for reverse-mode derivatives use the
+record-and-replay engine `rodas5p_replay`. The step-size controller is that of the `rodas5p_replay` recorder: with
+`solve_w=None` and the default gains the two take the same steps.
+
+| keyword | meaning |
+|---|---|
+| `rtol`, `atol` | tolerances of the error test, scalars or per component |
+| `norm_idx` | components in the error norm (root mean square of the scaled error); all by default |
+| `dt0` | first trial step (default `(ts[-1] - t0) / 100`) |
+| `max_steps` | maximum number of step attempts (default 16384) |
+| `beta1`, `beta2` | controller gains: an accepted step scales the step size by `0.9 * err**(-beta1) * err_prev**beta2`, clipped to [0.2, 5] (default 0.2, 0) |
+| `jac` | df/dy as `jac(t, y, p)` or a matrix, instead of automatic differentiation |
+| `solve_w` | solver of the step matrix W: default `lu_solve_w` (one LU factorization per step); `None` solves each stage separately |
+| `save_fn` | `save_fn(t, y)`: what is stored at each save time instead of the full state |
+
+The single step with the same hooks is `gradsolve.solvers.rodas5p_step.rodas5p_stages_and_error(f, t, y, dt, p, *, jac=None, solve_w=None)`,
+which returns the new state, the embedded error estimate and the continuous-extension coefficients from one evaluation of
+the stages.
+
 ## Options of `cuda_rodas5p` added in 0.5.0, and the one-launch modules
 
 Everything in this section is opt-in. With every option left at its default, a `cuda_rodas5p` build is the

@@ -545,6 +545,8 @@ def _field_for(problem: Problem):
     # A field registered by register_jax_field (jax_field) under this exact name routes to
     # the fused kernel exactly like a built-in. Plain dict membership (no lazy synthesis):
     # the generated field is written into _FIELD_REGISTRY at registration.
+    if _warp_kernel is None:                  # Warp not installed: no registered fields
+        return None
     entry = _warp_kernel._FIELD_REGISTRY.get(nm)
     if entry is not None:
         return (nm, entry[1])

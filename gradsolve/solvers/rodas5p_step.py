@@ -120,12 +120,47 @@ def rodas5p_dense_weights(theta):
     return th * RODAS5P_M + th * (1.0 - th) * inner
 
 
-def _rodas5p_stages(f, t, y, dt, p):
-    """Evaluate the s ROW stages; AD Jacobian df/dy + df/dt. Returns list k[0..s-1]."""
+def lu_solve_w(W):
+    """Solver of W x = b with ONE LU factorization of W per step, reused by every stage solve.
+
+    Returns ``solve(b) -> x``. The factors are taken of ``stop_gradient(W)`` and each solve is wrapped in
+    ``lax.custom_linear_solve`` with the same HIGHEST-precision matrix product that ``jnp.linalg.solve`` uses, so
+    values and derivatives are those of a per-stage ``jnp.linalg.solve(W, b)`` while W is factored once instead
+    of once per stage. Pass it as ``solve_w=lu_solve_w``.
+    """
+    lu_piv = jax.scipy.linalg.lu_factor(jax.lax.stop_gradient(W))
+
+    def matvec(x):
+        return jax.lax.dot_general(W, x, (((W.ndim - 1,), (x.ndim - 1,)), ((), ())),
+                                   precision=jax.lax.Precision.HIGHEST)
+
+    def solve(b):
+        return jax.lax.custom_linear_solve(
+            matvec, b,
+            solve=lambda _, x: jax.scipy.linalg.lu_solve(lu_piv, x, trans=0),
+            transpose_solve=lambda _, x: jax.scipy.linalg.lu_solve(lu_piv, x, trans=1))
+    return solve
+
+
+def _jacobian(f, t, y, p, jac):
+    """df/dy: in-step automatic differentiation (jac None), ``jac(t, y, p)`` (a callable) or ``jac`` (a matrix)."""
+    D = y.shape[-1]
+    if jac is None:
+        return jax.jacfwd(f, argnums=1)(t, y, p)
+    J = jac(t, y, p) if callable(jac) else jac
+    J = jnp.asarray(J, dtype=y.dtype)
+    if J.shape != (D, D):
+        raise ValueError(f"jac must give a ({D}, {D}) Jacobian df/dy, got shape {J.shape}")
+    return J
+
+
+def _rodas5p_stages(f, t, y, dt, p, jac=None, solve_w=None):
+    """Evaluate the s ROW stages; df/dy (AD, or ``jac``) + AD df/dt; W x = b solved per stage by
+    ``jnp.linalg.solve``, or by ``solve_w(W)`` when given. Returns list k[0..s-1]."""
     D = y.shape[-1]
     eye = jnp.eye(D, dtype=y.dtype)
     g = jnp.asarray(RODAS5P_GAMMA_DIAG, dtype=y.dtype)
-    J = jax.jacfwd(f, argnums=1)(t, y, p)
+    J = _jacobian(f, t, y, p, jac)
     f_t = jax.jacfwd(f, argnums=0)(t, y, p)
     # dt==0 padding must be an identity in value AND gradient. Every rhs term carries a dt
     # factor, but that is only an ALGEBRAIC identity: in IEEE arithmetic 0 * inf = NaN, so a
@@ -137,6 +172,7 @@ def _rodas5p_stages(f, t, y, dt, p):
     J = jnp.where(nz, J, jnp.zeros_like(J))
     f_t = jnp.where(nz, f_t, jnp.zeros_like(f_t))
     W = eye - dt * g * J
+    solve = (lambda b: jnp.linalg.solve(W, b)) if solve_w is None else solve_w(W)
     k = [None] * _N_STAGES
     for i in range(_N_STAGES):
         y_arg = y
@@ -146,7 +182,7 @@ def _rodas5p_stages(f, t, y, dt, p):
             accum = accum + float(RODAS5P_GAMMA[i, j]) * k[j]
         t_arg = t + float(RODAS5P_C[i]) * dt
         rhs = dt * f(t_arg, y_arg, p) + dt * (J @ accum) + (dt * dt * float(_GAMMA_ROWSUM[i])) * f_t
-        k[i] = jnp.linalg.solve(W, rhs)
+        k[i] = solve(rhs)
     return k
 
 
@@ -220,6 +256,35 @@ def rodas5p_stages_and_dense(f, t, y, dt, p):
             acc = acc + float(RODAS5P_HD[r, i]) * k[i]
         dense.append(acc)
     return y_next, (y, y_next, dense[0], dense[1], dense[2])
+
+
+def rodas5p_stages_and_error(f, t, y, dt, p, *, jac=None, solve_w=None):
+    """One Rodas5P step from ONE evaluation of the stages: ``(y_next, y_err, coeffs)``.
+
+    ``y_next`` and ``y_err`` are those of :func:`rodas5p_trial_step` and ``coeffs`` the bundle
+    ``(y_left, y_right, D1, D2, D3)`` of :func:`rodas5p_stages_and_dense` (feed it to
+    :func:`rodas5p_dense_eval`), with the same weights in the same accumulation order: with the default hooks
+    each output equals the corresponding function's bit for bit.
+
+    ``jac``: df/dy, a callable ``jac(t, y, p) -> (D, D)`` or a ``(D, D)`` matrix, used in place of the in-step
+    automatic-differentiation Jacobian (df/dt stays an automatic derivative in t). Derivatives of the step then
+    flow through ``jac``. ``solve_w``: ``solve_w(W) -> solve`` with ``W = I - gamma*dt*J`` and ``solve(b)``
+    returning x with W x = b; called once per step, its ``solve`` once per stage, so a factorization made in
+    ``solve_w`` serves the 8 stages (:func:`lu_solve_w`). Default: ``jnp.linalg.solve`` per stage.
+    """
+    k = _rodas5p_stages(f, t, y, dt, p, jac=jac, solve_w=solve_w)
+    y_next = y
+    y_err = jnp.zeros_like(y)
+    for i in range(_N_STAGES):
+        y_next = y_next + float(RODAS5P_M[i]) * k[i]
+        y_err = y_err + float(RODAS5P_M[i] - RODAS5P_MHAT[i]) * k[i]
+    dense = []
+    for r in range(3):
+        acc = jnp.zeros_like(y)
+        for i in range(_N_STAGES):
+            acc = acc + float(RODAS5P_HD[r, i]) * k[i]
+        dense.append(acc)
+    return y_next, y_err, (y, y_next, dense[0], dense[1], dense[2])
 
 
 #: Rodas5P on the two-tier contract. needs_jacobian=True -> records via record_rodas5p.

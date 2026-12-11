@@ -158,6 +158,7 @@ def test_chain_jit():
               act=np.ones((2, NK), np.int32), rule=np.array([[0.5, 0.6], [np.inf, np.inf]]),
               gidx=ch.gather_table({(-1, 0): np.arange(3), (0, 1): np.array([0, 1])}))
     a = ch.run(**kw, max_steps=5000)
-    b = jax.jit(lambda d: ch.run(**d, max_steps=5000))(kw)
+    with jax.default_device(jax.devices("cpu")[0]):          # CPU builds: the jitted call runs on the CPU platform
+        b = jax.jit(lambda d: ch.run(**d, max_steps=5000))(kw)
     for u, v in zip(a, b):
         assert np.array_equal(np.asarray(u), np.asarray(v), equal_nan=True)
