@@ -23,6 +23,11 @@ public repository; their entries are kept for reference.
   "last" and "off" drop the residual test of the tangent stage solves on the other stages; the test only sets the tangent status, so
   solutions and tangents are unchanged. The default build is unchanged.
 
+### Fixed
+- The field and Jacobian translators (`register_jax_field`, `jaxpr_to_warp_field`, `jaxpr_to_warp_jacobian`) reuse a cached
+  translation only for the same function object. Before, a function created after another one was collected could receive the
+  earlier function's translation.
+
 ## [0.6.0] - 2026-12-11
 
 ### Added

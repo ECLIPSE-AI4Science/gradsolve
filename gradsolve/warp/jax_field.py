@@ -363,6 +363,23 @@ def _cache_key(f_jax, dim, n_params, wp_scalar):
     return (id(underlying), id(bound), int(dim), int(n_params), wp_scalar)
 
 
+def _cache_ident(f_jax):
+    """The objects whose ids form the cache key. Each cache entry keeps them alive and is used only when they are the same
+    objects, so an id freed by a collected function and reused by a new one cannot return the old function's field."""
+    return (getattr(f_jax, "__func__", f_jax), getattr(f_jax, "__self__", None))
+
+
+def _cache_get(cache, key, f_jax):
+    hit = cache.get(key)
+    if hit is None:
+        return None
+    ident, result = hit
+    now = _cache_ident(f_jax)
+    if ident[0] is now[0] and ident[1] is now[1]:
+        return result
+    return None
+
+
 # Warp evaluates a @wp.func's SOURCE (via inspect.getsourcelines) at codegen time, so the
 # function cannot come from a bare exec() string — it must live in a real importable file.
 # We write each generated field to a throwaway .py in a per-process temp dir and exec its
@@ -404,7 +421,7 @@ def jaxpr_to_warp_field(f_jax, dim, n_params, *, wp_scalar):
     if wp_scalar not in _PRECISION_SCALARS:
         raise ValueError(f"wp_scalar must be one of {_PRECISION_SCALARS}, got {wp_scalar!r}")
     key = _cache_key(f_jax, dim, n_params, wp_scalar)
-    cached = _FIELD_CACHE.get(key)
+    cached = _cache_get(_FIELD_CACHE, key, f_jax)
     if cached is not None:
         return cached
 
@@ -443,7 +460,7 @@ def jaxpr_to_warp_field(f_jax, dim, n_params, *, wp_scalar):
         namespace,
     )
     result = (field, vecD, vecP)
-    _FIELD_CACHE[key] = result
+    _FIELD_CACHE[key] = (_cache_ident(f_jax), result)
     return result
 
 
@@ -469,7 +486,7 @@ def jaxpr_to_warp_jacobian(f_jax, dim, n_params, *, wp_scalar):
     if wp_scalar not in _PRECISION_SCALARS:
         raise ValueError(f"wp_scalar must be one of {_PRECISION_SCALARS}, got {wp_scalar!r}")
     key = _cache_key(f_jax, dim, n_params, wp_scalar)
-    cached = _JAC_CACHE.get(key)
+    cached = _cache_get(_JAC_CACHE, key, f_jax)
     if cached is not None:
         return cached
 
@@ -505,7 +522,7 @@ def jaxpr_to_warp_jacobian(f_jax, dim, n_params, *, wp_scalar):
     namespace = {"wp": wp, "wp_scalar": wp_scalar, "vecD": vecD, "matDD": matDD, "vecP": vecP}
     jac = _emit_func("jac", body, "J", "t: wp_scalar, y: vecD, p: vecP", namespace)
     result = (jac, vecD, matDD, vecP)
-    _JAC_CACHE[key] = result
+    _JAC_CACHE[key] = (_cache_ident(f_jax), result)
     return result
 
 
