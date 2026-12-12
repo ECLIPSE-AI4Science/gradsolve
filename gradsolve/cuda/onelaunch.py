@@ -34,6 +34,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import hashlib
+import math
 import re
 from typing import NamedTuple
 
@@ -119,6 +120,7 @@ struct OLArgs {
   const double* tsave; const double* srctab; const int* live;
   const float* tab32; const float* tsave32; const float* srctab32;      // float32 phases only
   OL_SREAL* S; double* yf; double* y20; int* cnt;   // cnt [6, n]: na1, nr1, st1, na2, nr2, st2
+  double tol2;              // phase 2's tolerances are rtol, atol times tol2 (1.0: the same as phase 1's)
 };
 #ifdef __CUDACC__
   #define OL_HD __host__ __device__
@@ -177,7 +179,7 @@ OL_HD inline void gs_ol_one(const OLArgs& a, long long j) {
     sv2.ts = ts + j0; sv2.srow = sr + (long long)j0 * P1_NSROW; sv2.S = a.S + (long long)j0 * P1_NSRC * a.sn;
     sv2.sn = a.sn; sv2.col = j * a.cs; sv2.nsave = j1 - j0; sv2.live = lv + j0;
     int a2 = 0, r2 = 0;
-    const int s2 = ph2::solve_one(y2, pl, tb, t1, t2, a.dt02[j], a.rtol[j], a.atol[j], a.max_steps, &a2, &r2, &sv2);
+    const int s2 = ph2::solve_one(y2, pl, tb, t1, t2, a.dt02[j], a.rtol[j] * a.tol2, a.atol[j] * a.tol2, a.max_steps, &a2, &r2, &sv2);
     cnt[3 * n + j] = a2; cnt[4 * n + j] = r2; cnt[5 * n + j] = s2;
     if (j1 < nsave) ol_fill_failed(a, j, j1, lv);
     for (int i = 0; i < P1_DIM; ++i) a.yf[(long long)i * n + j] = i < P2_DIM ? y2[i] : (double)NAN;
@@ -236,7 +238,7 @@ OL_HD inline void gs_ol_one(const OLArgs& a, long long j) {
     sv2.ts = ts + j0; sv2.srow = sr + (long long)j0 * P1_NSROW; sv2.S = a.S + (long long)j0 * P1_NSRC * a.sn;
     sv2.sn = a.sn; sv2.col = j * a.cs; sv2.nsave = j1 - j0; sv2.live = lv + j0;
     int a2 = 0, r2 = 0;
-    const int s2 = ph2::solve_one(y2, pl2, tb, (R2)t1, (R2)t2, (R2)a.dt02[j], (R2)a.rtol[j], (R2)a.atol[j], a.max_steps,
+    const int s2 = ph2::solve_one(y2, pl2, tb, (R2)t1, (R2)t2, (R2)a.dt02[j], (R2)(a.rtol[j] * a.tol2), (R2)(a.atol[j] * a.tol2), a.max_steps,
                                   &a2, &r2, &sv2);
     cnt[3 * n + j] = a2; cnt[4 * n + j] = r2; cnt[5 * n + j] = s2;
     if (j1 < nsave) ol_fill_failed(a, j, j1, lv);
@@ -319,7 +321,7 @@ OL_HD inline void gs_ol_warp_one(const OLArgs& a, long long j, ph1::WarpShared* 
     ph2::SaveCtx sv2;
     sv2.ts = ts + j0; sv2.srow = sr + (long long)j0 * P1_NSROW; sv2.S = a.S + (long long)j0 * P1_NSRC * a.sn;
     sv2.sn = a.sn; sv2.col = j * a.cs; sv2.nsave = j1 - j0; sv2.live = lv + j0;
-    s2 = ph2::gsw_solve_core(sh2, a.y20 + j, n, a.yf + j, n, pl, tb, t1, t2, a.dt02[j], a.rtol[j], a.atol[j],
+    s2 = ph2::gsw_solve_core(sh2, a.y20 + j, n, a.yf + j, n, pl, tb, t1, t2, a.dt02[j], a.rtol[j] * a.tol2, a.atol[j] * a.tol2,
                              a.max_steps, &a2, &r2, &sv2);
     if (j1 < nsave && OL_LANE == 0) ol_fill_failed(a, j, j1, lv);
     for (int i = P2_DIM + OL_LANE; i < P1_DIM; i += OL_NL) a.yf[(long long)i * n + j] = (double)NAN;
@@ -384,7 +386,7 @@ static void ol_host_loop(const OLArgs& a) {
 # dt02, tstop2, rtol, atol [n] (f64), tab[G, L], group[n] (s32), tsave[G, NS], srctab[G, NS * NSROW], live[G, NS] (s32),
 # tab32, tsave32, srctab32 (f32; empty unless the phases are float32), tmap[m] (s32, m = 0 or >= n). Rets S
 # (SoA [NS * NSRC, n] or caller (n, NS, NSRC); OL_SREAL), yf[D1, n], y20[D2, n] (f64), cnt[6, n] (s32).
-# Attrs max_steps, block, s_caller (1: caller layout).
+# Attrs max_steps, block, s_caller (1: caller layout), tol2 (phase 2's tolerances = rtol, atol times tol2).
 _FFI = r'''
 #ifdef GRADSOLVE_FFI
 typedef ffi::Buffer<ffi::F64> OLB;
@@ -396,7 +398,7 @@ typedef ffi::ResultBuffer<ffi::S32> OLRI;
 static const char* ol_args(OLArgs* a, OLB& y0, OLB& p, OLB& t0, OLB& tsw, OLB& tend, OLB& dt0, OLB& dt02, OLB& tstop2, OLB& rtol,
                            OLB& atol, OLB& tab, OLI& group, OLB& tsave, OLB& srctab, OLI& live, OLF& tab32,
                            OLF& tsave32, OLF& srctab32, OLRS& S, OLR& yf, OLR& y20, OLRI& cnt, int64_t max_steps,
-                           int64_t s_caller) {
+                           int64_t s_caller, double tol2) {
   const long long n = (long long)t0.element_count();
   const long long ns = (long long)tsave.dimensions().back();
   if (y0.element_count() != (size_t)(P1_DIM * n)) return "y0 must be [D1, n]";
@@ -413,7 +415,7 @@ static const char* ol_args(OLArgs* a, OLB& y0, OLB& p, OLB& t0, OLB& tsw, OLB& t
   if (tab32.element_count() != tab.element_count() || tsave32.element_count() != tsave.element_count() ||
       srctab32.element_count() != srctab.element_count()) return "tab32 / tsave32 / srctab32 must match tab / tsave / srctab";
 #endif
-  a->n = n; a->max_steps = (int)max_steps; a->nsave = (int)ns;
+  a->n = n; a->max_steps = (int)max_steps; a->nsave = (int)ns; a->tol2 = tol2;
   a->sn = s_caller ? 1 : n; a->cs = s_caller ? ns * P1_NSRC : 1;
   a->y0 = y0.typed_data(); a->p = p.typed_data(); a->t0 = t0.typed_data(); a->tsw = tsw.typed_data();
   a->tend = tend.typed_data(); a->dt0 = dt0.typed_data(); a->dt02 = dt02.typed_data(); a->tstop2 = tstop2.typed_data(); a->rtol = rtol.typed_data();
@@ -426,15 +428,15 @@ static const char* ol_args(OLArgs* a, OLB& y0, OLB& p, OLB& t0, OLB& tsw, OLB& t
 #define OL_BIND .Arg<OLB>().Arg<OLB>().Arg<OLB>().Arg<OLB>().Arg<OLB>().Arg<OLB>().Arg<OLB>().Arg<OLB>().Arg<OLB>().Arg<OLB>() \
     .Arg<OLB>().Arg<OLI>().Arg<OLB>().Arg<OLB>().Arg<OLI>().Arg<OLF>().Arg<OLF>().Arg<OLF>().Arg<OLI>() \
     .Ret<ffi::Buffer<OL_SFFI>>().Ret<OLB>().Ret<OLB>().Ret<OLI>() \
-    .Attr<int64_t>("max_steps").Attr<int64_t>("block").Attr<int64_t>("s_caller")
+    .Attr<int64_t>("max_steps").Attr<int64_t>("block").Attr<int64_t>("s_caller").Attr<double>("tol2")
 #define OL_PARAMS OLB y0, OLB p, OLB t0, OLB tsw, OLB tend, OLB dt0, OLB dt02, OLB tstop2, OLB rtol, OLB atol, OLB tab, OLI group, \
     OLB tsave, OLB srctab, OLI live, OLF tab32, OLF tsave32, OLF srctab32, OLI tmap, OLRS S, OLR yf, OLR y20, OLRI cnt, \
-    int64_t max_steps, int64_t block, int64_t s_caller
+    int64_t max_steps, int64_t block, int64_t s_caller, double tol2
 #ifdef __CUDACC__
 static ffi::Error OneLaunchFwdImpl(cudaStream_t stream, OL_PARAMS) {
   OLArgs a;
   const char* why = ol_args(&a, y0, p, t0, tsw, tend, dt0, dt02, tstop2, rtol, atol, tab, group, tsave, srctab, live, tab32,
-                            tsave32, srctab32, S, yf, y20, cnt, max_steps, s_caller);
+                            tsave32, srctab32, S, yf, y20, cnt, max_steps, s_caller, tol2);
   if (why) return ffi::Error::InvalidArgument(std::string("OneLaunchFwd: ") + why);
   const long long m = (long long)tmap.element_count();
   if (m != 0 && m < a.n) return ffi::Error::InvalidArgument("OneLaunchFwd: tmap must be empty or have >= n entries");
@@ -447,7 +449,7 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(OneLaunchFwd, OneLaunchFwdImpl, ffi::Ffi::Bind().C
 static ffi::Error OneLaunchFwdImpl(OL_PARAMS) {
   OLArgs a;
   const char* why = ol_args(&a, y0, p, t0, tsw, tend, dt0, dt02, tstop2, rtol, atol, tab, group, tsave, srctab, live, tab32,
-                            tsave32, srctab32, S, yf, y20, cnt, max_steps, s_caller);
+                            tsave32, srctab32, S, yf, y20, cnt, max_steps, s_caller, tol2);
   if (why) return ffi::Error::InvalidArgument(std::string("OneLaunchFwd: ") + why);
   (void)tmap; (void)block;            // the host loop's order does not change any trajectory's arithmetic
   ol_host_loop(a);
@@ -533,6 +535,14 @@ class _Spec(NamedTuple):
 
 _HANDLES = {}
 _REGISTERED = set()
+
+
+def _check_tol2(tol2):
+    """tol2 as a python float, finite and positive (it multiplies rtol and atol of phase 2); a ValueError otherwise."""
+    t = float(tol2)
+    if not (math.isfinite(t) and t > 0.0):
+        raise ValueError(f"tol2 must be a finite number > 0, got {tol2!r}")
+    return t
 
 
 class OneLaunchHandle:
@@ -656,29 +666,32 @@ class OneLaunchHandle:
             out.update(tab32=e, tsave32=e, srctab32=e)
         return out
 
-    def run(self, inputs, *, max_steps=50000, block=None, s_layout="caller"):
+    def run(self, inputs, *, max_steps=50000, block=None, s_layout="caller", tol2=1.0):
         """The kernel call on prepare()'s inputs. Returns a dict of device arrays: S ((n, NSAVE, NSRC) for
         s_layout="caller", the default, or the SoA [NSAVE * NSRC, n] for "soa"; float32 for float32 phases), yf [D1, n]
         (phase 2's end state in rows 0..D2-1 for a switching trajectory, NaN below; phase 1's otherwise), y20 [D2, n]
         (the in-kernel remap; NaN where phase 2 did not run), and per trajectory n_acc1, n_rej1, status1, n_acc2,
         n_rej2, status2 (module docstring). block: threads per block (default 64 per-thread, 32 = one warp per block
-        for the warp layout). jit-able; called eagerly, one cached executable per (max_steps, block, s_layout)."""
+        for the warp layout). tol2 (default 1.0, which changes no bit): phase 2 runs at rtol and atol times tol2, phase 1 at rtol and
+        atol (a tighter second phase for the few steps it takes); finite and > 0, a ValueError otherwise. jit-able; called eagerly, one cached executable per
+        (max_steps, block, s_layout, tol2)."""
         if s_layout not in ("caller", "soa"):
             raise ValueError(f"s_layout must be 'caller' or 'soa', got {s_layout!r}")
+        tol2 = _check_tol2(tol2)
         blk = int(block) if block is not None else (32 if self.layout == "warp" else 64)
         inputs = C._place_cpu(self.h1, inputs)
         if any(isinstance(v, jax.core.Tracer) for v in inputs.values()):
-            return _run_body(self.spec, inputs, int(max_steps), blk, s_layout)
+            return _run_body(self.spec, inputs, int(max_steps), blk, s_layout, tol2)
         with C._on(self.device):
-            return _run_jit(self.spec, int(max_steps), blk, s_layout)(inputs)
+            return _run_jit(self.spec, int(max_steps), blk, s_layout, tol2)(inputs)
 
 
 @functools.lru_cache(maxsize=None)
-def _run_jit(spec, max_steps, block, s_layout):
-    return jax.jit(functools.partial(_run_body, spec, max_steps=max_steps, block=block, s_layout=s_layout))
+def _run_jit(spec, max_steps, block, s_layout, tol2=1.0):
+    return jax.jit(functools.partial(_run_body, spec, max_steps=max_steps, block=block, s_layout=s_layout, tol2=tol2))
 
 
-def _run_body(spec, inp, max_steps, block, s_layout):
+def _run_body(spec, inp, max_steps, block, s_layout, tol2=1.0):
     n = int(inp["t0"].shape[0])
     ns = int(inp["tsave"].shape[1])
     sdt = jnp.float32 if spec.layout == "thread32" else jnp.float64
@@ -691,7 +704,7 @@ def _run_body(spec, inp, max_steps, block, s_layout):
                                inp["rtol"], inp["atol"], inp["tab"], inp["group"], inp["tsave"], inp["srctab"],
                                inp["live"], inp["tab32"], inp["tsave32"], inp["srctab32"], inp["tmap"],
                                max_steps=np.int64(max_steps), block=np.int64(block),
-                               s_caller=np.int64(1 if s_layout == "caller" else 0))
+                               s_caller=np.int64(1 if s_layout == "caller" else 0), tol2=np.float64(tol2))
     return dict(S=S, yf=yf, y20=y20, n_acc1=cnt[0], n_rej1=cnt[1], status1=cnt[2], n_acc2=cnt[3], n_rej2=cnt[4],
                 status2=cnt[5])
 
@@ -776,6 +789,7 @@ struct OLTArgs {
   const double* dtend;
   const OLT_R* tab_r; const OLT_R* tsave_r; const OLT_R* srctab_r; const OLT_R* dtab_r; const OLT_R* dsrctab_r; const OLT_R* dtsave_r;
   OLT_R* S; OLT_R* dS; double* yf; double* dyf; double* y20; double* dy20; int* cnt; int* tst;
+  double tol2;              // phase 2's tolerances are rtol, atol times tol2 (1.0: the same as phase 1's)
 };
 #ifdef __CUDACC__
   #define OLT_HD __host__ __device__
@@ -856,7 +870,7 @@ OLT_HD inline void gs_olt_one(const OLTArgs& a, long long j, int kdir) {
     sv2.ts = ts + j0; sv2.srow = sr + (long long)j0 * P1_NSROW; sv2.S = a.S + (long long)j0 * P1_NSRC * a.sn;
     sv2.sn = a.sn; sv2.col = j * a.cs; sv2.nsave = nsave - j0; sv2.live = lv + j0;
     int a2 = 0, r2 = 0, q2 = 0;
-    const int s2 = ph2::solve_one(y2, pl, tb, (R)t1, (R)te, (R)a.dt02[j], (R)a.rtol[j], (R)a.atol[j], a.max_steps, &a2, &r2, &sv2,
+    const int s2 = ph2::solve_one(y2, pl, tb, (R)t1, (R)te, (R)a.dt02[j], (R)(a.rtol[j] * a.tol2), (R)(a.atol[j] * a.tol2), a.max_steps, &a2, &r2, &sv2,
                                   yd2, &tc2, &q2);
     a.tst[((long long)P1_NT + kdir) * n + j] = q2;
     if (kdir == 0) {
@@ -904,6 +918,148 @@ static void olt_host_loop(const OLTArgs& a) {
 #endif
 '''
 
+_DRIVER_TAN_WARP = r'''
+#ifdef __CUDA_ARCH__
+  #define OLTW_LANE ((int)(threadIdx.x & 31u))
+  #define OLTW_NL 32
+  #define OLTW_SYNC __syncwarp();
+#else
+  #define OLTW_LANE 0
+  #define OLTW_NL 1
+  #define OLTW_SYNC
+#endif
+// Warp layout: one warp per trajectory carries the primal once and all NT directions (each phase's own warp tangent core,
+// gswt_solve_core: state and tangents in shared memory, lanes over components). The per-direction context of a phase (pd,
+// tabd, t1d, tsd, srowd, dS) as the engine's warp kernel sets it, for phase 2 from its first save j0 on.
+template <class WS>
+OLT_HD inline void oltw_ctx(WS* s, const OLTArgs& a, long long j, long long g, const double* t1d, long long j0) {
+  const long long n = a.n;
+  const int nsave = a.nsave;
+  for (int q = OLTW_LANE; q < P1_NT * (P1_NPARAM + 1); q += OLTW_NL) {
+    const int k = q / (P1_NPARAM + 1), c = q - k * (P1_NPARAM + 1);
+    s->pd[k][c] = c < P1_NPARAM ? a.dp[((long long)k * P1_PW + c) * n + j] : 0.0;
+  }
+  for (int k = OLTW_LANE; k < P1_NT; k += OLTW_NL) {
+    s->tabd[k] = (P1_NTAB > 0) ? a.dtab + g * (long long)P1_NTAB * P1_NT + k : a.dtab;
+    s->t1d[k] = t1d[(long long)k * n + j];
+    s->tsd[k] = a.dtsave + g * nsave * P1_NT + k + j0 * P1_NT;
+    s->srowd[k] = a.dsrctab + g * nsave * P1_NSROW * P1_NT + k + j0 * P1_NSROW * P1_NT;
+    s->dS[k] = a.dS + (long long)k * nsave * P1_NSRC * n + j0 * P1_NSRC * a.sn;
+  }
+  OLTW_SYNC
+}
+// Trajectory j, every direction: phase 1 to t1 (its own saves t_save <= t1), the remap and its jvp at t1 (lane k: direction
+// k, from phase 1's end state in yf / dyf; direction 0 also writes y20), phase 2 from t1 to t_end in phase 2's shared region
+// (phase 1's stride), phase 2's end tangent from its shared state into dyf rows 0..D2-1 (NaN below), as gs_olt_one lays out.
+OLT_HD inline void gs_oltw_one(const OLTArgs& a, long long j, ph1::WarpShared* h1, ph2::WarpShared* h2) {
+  const long long n = a.n;
+  const int nsave = a.nsave;
+  double pl[P1_NPARAM + 1];
+  for (int c = 0; c < P1_NPARAM; ++c) pl[c] = a.p[(long long)c * n + j];
+  pl[P1_NPARAM] = 0.0;
+  const long long g = a.group[j];
+  const double* tb = (P1_NTAB > 0) ? a.tab + g * (long long)P1_NTAB : a.tab;
+  const double* ts = a.tsave + g * nsave;
+  const double* sr = a.srctab + g * nsave * P1_NSROW;
+  const int* lv = a.live + g * nsave;
+  const double te = a.tend[j], t1 = a.t1[j];
+  const int j0 = olt_j0(ts, nsave, t1);
+  ph1::WarpShared* s1 = ph1::gsw_sh(h1);
+  oltw_ctx(s1, a, j, g, a.dt1, 0);
+  ph1::SaveCtx sv1;
+  sv1.ts = ts; sv1.srow = sr; sv1.S = a.S; sv1.sn = a.sn; sv1.col = j * a.cs; sv1.nsave = j0; sv1.live = lv;
+  int a1 = 0, r1 = 0, q1[P1_NT];
+  const int st1 = ph1::gswt_solve_core(s1, a.y0 + j, n, a.yf + j, n, pl, tb, a.t0[j], t1, a.dt0[j], a.rtol[j], a.atol[j],
+                                       a.max_steps, &a1, &r1, &sv1, a.dy0 + j, a.dyf + j, n, q1);
+  if (OLTW_LANE == 0) {
+    for (int k = 0; k < P1_NT; ++k) a.tst[(long long)k * n + j] = q1[k];
+    a.cnt[0 * n + j] = a1; a.cnt[1 * n + j] = r1; a.cnt[2 * n + j] = st1;
+  }
+  if (t1 < te && (st1 == 0 || st1 == 4)) {   // 4: live saves before t0 (phase 1's window ends at t1), as the per-thread driver
+    for (int k = OLTW_LANE; k < P1_NT; k += OLTW_NL) {
+      double y64[P1_DIM], yd64[P1_DIM], pdl64[P1_NPARAM + 1], y2d[P2_DIM], yd2d[P2_DIM];
+      for (int i = 0; i < P1_DIM; ++i) { y64[i] = a.yf[(long long)i * n + j]; yd64[i] = a.dyf[((long long)k * P1_DIM + i) * n + j]; }
+      for (int c = 0; c < P1_NPARAM; ++c) pdl64[c] = a.dp[((long long)k * P1_PW + c) * n + j];
+      pdl64[P1_NPARAM] = 0.0;
+      const double* tabd64 = (P1_NTAB > 0) ? a.dtab + g * (long long)P1_NTAB * P1_NT + k : a.dtab;
+      ph1::rm::remap_dot(t1, a.dt1[(long long)k * n + j], y64, yd64, pl, pdl64, tb, tabd64, y2d, yd2d);
+      if (k == 0) for (int i = 0; i < P2_DIM; ++i) a.y20[(long long)i * n + j] = y2d[i];
+      for (int i = 0; i < P2_DIM; ++i) a.dy20[((long long)k * P2_DIM + i) * n + j] = yd2d[i];
+    }
+    OLTW_SYNC
+    ph2::WarpShared* s2 = ph2::gsw_sh(h2);
+    oltw_ctx(s2, a, j, g, a.dtend, j0);
+    ph2::SaveCtx sv2;
+    sv2.ts = ts + j0; sv2.srow = sr + (long long)j0 * P1_NSROW; sv2.S = a.S + (long long)j0 * P1_NSRC * a.sn;
+    sv2.sn = a.sn; sv2.col = j * a.cs; sv2.nsave = nsave - j0; sv2.live = lv + j0;
+    int a2 = 0, r2 = 0, q2[P1_NT];
+    // the core's ydout (D2 rows per direction) lands in dyf with phase 2's stride; the rows are rewritten below from s2->yd
+    const int st2 = ph2::gswt_solve_core(s2, a.y20 + j, n, a.yf + j, n, pl, tb, t1, te, a.dt02[j], a.rtol[j] * a.tol2,
+                                         a.atol[j] * a.tol2, a.max_steps, &a2, &r2, &sv2, a.dy20 + j, a.dyf + j, n, q2);
+    if (OLTW_LANE == 0) {
+      for (int k = 0; k < P1_NT; ++k) a.tst[((long long)P1_NT + k) * n + j] = q2[k];
+      a.cnt[3 * n + j] = a2; a.cnt[4 * n + j] = r2; a.cnt[5 * n + j] = st2;
+    }
+    for (int q = OLTW_LANE; q < P1_NT * P1_DIM; q += OLTW_NL) {
+      const int k = q / P1_DIM, i = q - k * P1_DIM;
+      a.dyf[((long long)k * P1_DIM + i) * n + j] = i < P2_DIM ? (double)s2->yd[k][i] : (double)NAN;
+    }
+    for (int i = P2_DIM + OLTW_LANE; i < P1_DIM; i += OLTW_NL) a.yf[(long long)i * n + j] = (double)NAN;
+    OLTW_SYNC
+  } else {
+    if (OLTW_LANE == 0) {
+      for (int k = 0; k < P1_NT; ++k) a.tst[((long long)P1_NT + k) * n + j] = 0;
+      a.cnt[3 * n + j] = 0; a.cnt[4 * n + j] = 0; a.cnt[5 * n + j] = (t1 < te) ? -2 : -1;
+    }
+    for (int i = OLTW_LANE; i < P2_DIM; i += OLTW_NL) a.y20[(long long)i * n + j] = (double)NAN;
+    for (int q = OLTW_LANE; q < P1_NT * P2_DIM; q += OLTW_NL) a.dy20[(long long)q * n + j] = (double)NAN;
+    if (t1 < te) for (int k = OLTW_LANE; k < P1_NT; k += OLTW_NL) olt_fill(a, j, k, j0, lv);
+    OLTW_SYNC
+  }
+}
+#ifdef __CUDACC__
+// Warp w of the grid takes slot w: trajectory tmap[w] (-1 = idle), or w with no tmap; gsw_sh() derives each phase's region.
+extern "C" __global__ void gs_oltw_kernel(OLTArgs a, const int* __restrict__ tmap, long long nslot) {
+  const long long w = ((long long)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+  if (w >= nslot) return;                       // the whole warp leaves together
+  const long long j = tmap ? (long long)tmap[w] : w;
+  if (j < 0) return;
+  gs_oltw_one(a, j, nullptr, nullptr);
+}
+#ifdef GRADSOLVE_FFI
+// Block = whole warps (32..1024), one phase-1 WarpShared per warp in dynamic shared memory, opted in above 48 KB on every launch.
+static char oltw_why_buf[480];
+static const char* olt_launch(cudaStream_t stream, const OLTArgs& a, const int* tmap, long long nslot, long long block) {
+  int b = ((block > 0 ? (int)block : 32) / 32) * 32;
+  if (b < 32) b = 32;
+  if (b > 1024) b = 1024;
+  const int wpb = b / 32;
+  const size_t smem = (size_t)wpb * sizeof(ph1::WarpShared);
+  if (smem > (size_t)48 * 1024) {
+    cudaError_t e = cudaFuncSetAttribute(gs_oltw_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+    if (e != cudaSuccess) {
+      (void)cudaGetLastError();
+      snprintf(oltw_why_buf, sizeof(oltw_why_buf), "shared-memory opt-in of %zu bytes (%d warps x %zu) for block %d: %s",
+               smem, wpb, sizeof(ph1::WarpShared), b, cudaGetErrorString(e));
+      return oltw_why_buf;
+    }
+  }
+  if (nslot > 0) gs_oltw_kernel<<<(unsigned)((nslot + wpb - 1) / wpb), b, smem, stream>>>(a, tmap, nslot);
+  cudaError_t e = cudaGetLastError();
+  if (e == cudaSuccess) return nullptr;
+  snprintf(oltw_why_buf, sizeof(oltw_why_buf), "%s (block %d, dynamic shared memory %zu bytes)", cudaGetErrorString(e), b, smem);
+  return oltw_why_buf;
+}
+#endif
+#else
+static void olt_host_loop(const OLTArgs& a) {
+  static thread_local ph1::WarpShared sh1;     // host emulation: the lanes run one after another inside each phase
+  static thread_local ph2::WarpShared sh2;
+  for (long long j = 0; j < a.n; ++j) gs_oltw_one(a, j, &sh1, &sh2);
+}
+#endif
+'''
+
 _FFI_TAN = r'''
 #ifdef GRADSOLVE_FFI
 typedef ffi::Buffer<ffi::F64> OTB;
@@ -915,12 +1071,12 @@ typedef ffi::ResultBuffer<ffi::S32> OTRI;
 #define OLT_PARAMS OTB y0, OTB p, OTB t0, OTB t1, OTB tend, OTB dt0, OTB dt02, OTB rtol, OTB atol, OTB tab, OTI group, OTB tsave, \
     OTB srctab, OTI live, OTB dy0, OTB dp, OTB dtab, OTB dsrctab, OTB dtsave, OTB dt1, OTB dtend, OTI tmap, OTBR tab_r, OTBR tsave_r, \
     OTBR srctab_r, OTBR dtab_r, OTBR dsrctab_r, OTBR dtsave_r, OTRR S, OTRR dS, OTR yf, OTR dyf, OTR y20, OTR dy20, OTRI cnt, OTRI tst, \
-    int64_t max_steps, int64_t block
+    int64_t max_steps, int64_t block, double tol2
 static const char* olt_args(OLTArgs* a, OTB& y0, OTB& p, OTB& t0, OTB& t1, OTB& tend, OTB& dt0, OTB& dt02, OTB& rtol, OTB& atol,
                             OTB& tab, OTI& group, OTB& tsave, OTB& srctab, OTI& live, OTB& dy0, OTB& dp, OTB& dtab, OTB& dsrctab,
                             OTB& dtsave, OTB& dt1, OTB& dtend, OTBR& tab_r, OTBR& tsave_r, OTBR& srctab_r, OTBR& dtab_r,
                             OTBR& dsrctab_r, OTBR& dtsave_r, OTRR& S, OTRR& dS, OTR& yf, OTR& dyf, OTR& y20, OTR& dy20, OTRI& cnt,
-                            OTRI& tst, int64_t max_steps) {
+                            OTRI& tst, int64_t max_steps, double tol2) {
   const long long n = (long long)t0.element_count();
   const long long ns = (long long)tsave.dimensions().back();
   if (y0.element_count() != (size_t)(P1_DIM * n)) return "y0 must be [D1, n]";
@@ -939,7 +1095,7 @@ static const char* olt_args(OLTArgs* a, OTB& y0, OTB& p, OTB& t0, OTB& t1, OTB& 
   if (yf->element_count() != (size_t)(P1_DIM * n) || dyf->element_count() != (size_t)(P1_NT * P1_DIM * n) ||
       y20->element_count() != (size_t)(P2_DIM * n) || dy20->element_count() != (size_t)(P1_NT * P2_DIM * n)) return "yf / dyf / y20 / dy20 shapes";
   if (cnt->element_count() != (size_t)(6 * n) || tst->element_count() != (size_t)(2 * P1_NT * n)) return "cnt / tst shapes";
-  a->n = n; a->max_steps = (int)max_steps; a->nsave = (int)ns; a->sn = 1; a->cs = ns * P1_NSRC;
+  a->n = n; a->max_steps = (int)max_steps; a->nsave = (int)ns; a->sn = 1; a->cs = ns * P1_NSRC; a->tol2 = tol2;
   a->y0 = y0.typed_data(); a->p = p.typed_data(); a->t0 = t0.typed_data(); a->t1 = t1.typed_data(); a->tend = tend.typed_data();
   a->dt0 = dt0.typed_data(); a->dt02 = dt02.typed_data(); a->rtol = rtol.typed_data(); a->atol = atol.typed_data();
   a->tab = tab.typed_data(); a->group = group.typed_data(); a->tsave = tsave.typed_data(); a->srctab = srctab.typed_data();
@@ -964,9 +1120,9 @@ static const char* olt_args(OLTArgs* a, OTB& y0, OTB& p, OTB& t0, OTB& t1, OTB& 
     .Arg<OTI>().Arg<OTB>().Arg<OTB>().Arg<OTI>().Arg<OTB>().Arg<OTB>().Arg<OTB>().Arg<OTB>().Arg<OTB>().Arg<OTB>().Arg<OTB>() \
     .Arg<OTI>().Arg<OTBR>().Arg<OTBR>().Arg<OTBR>().Arg<OTBR>().Arg<OTBR>().Arg<OTBR>() \
     .Ret<OTBR>().Ret<OTBR>().Ret<OTB>().Ret<OTB>().Ret<OTB>().Ret<OTB>().Ret<OTI>().Ret<OTI>() \
-    .Attr<int64_t>("max_steps").Attr<int64_t>("block")
+    .Attr<int64_t>("max_steps").Attr<int64_t>("block").Attr<double>("tol2")
 #define OLT_CALL olt_args(&a, y0, p, t0, t1, tend, dt0, dt02, rtol, atol, tab, group, tsave, srctab, live, dy0, dp, dtab, dsrctab, \
-    dtsave, dt1, dtend, tab_r, tsave_r, srctab_r, dtab_r, dsrctab_r, dtsave_r, S, dS, yf, dyf, y20, dy20, cnt, tst, max_steps)
+    dtsave, dt1, dtend, tab_r, tsave_r, srctab_r, dtab_r, dsrctab_r, dtsave_r, S, dS, yf, dyf, y20, dy20, cnt, tst, max_steps, tol2)
 #ifdef __CUDACC__
 static ffi::Error OneLaunchTanImpl(cudaStream_t stream, OLT_PARAMS) {
   OLTArgs a;
@@ -994,36 +1150,46 @@ XLA_FFI_DEFINE_HANDLER_SYMBOL(OneLaunchTan, OneLaunchTanImpl, ffi::Ffi::Bind() O
 '''
 
 
-def combined_source_tan(src1, src2, remap_c, D1, D2, P, L, nsrow, nsrc, nt, f32=False):
-    """The tangent one-launch C++ source: phase bodies (per-thread tangent builds) in namespaces ph1 / ph2, remap_dot in
-    ph1::rm (always double: typedef double real there), the driver and the FFI handler OneLaunchTan. f32: both phases are
-    float32 builds (OLT_R = float)."""
-    b1, m1 = _trim_thread(src1, "phase-1")
-    b2, m2 = _trim_thread(src2, "phase-2")
-    out = ["// gradsolve tangent one launch (per-thread): generated, do not edit", _HEAD]
+def combined_source_tan(src1, src2, remap_c, D1, D2, P, L, nsrow, nsrc, nt, f32=False, layout="thread"):
+    """The tangent one-launch C++ source: phase bodies (per-thread tangent builds, or with layout="warp" warp tangent builds,
+    phase 2's shared region at phase 1's stride) in namespaces ph1 / ph2, remap_dot in ph1::rm (always double: typedef double
+    real there), the driver and the FFI handler OneLaunchTan. f32: both phases are float32 builds (OLT_R = float; per-thread only)."""
+    warp = layout == "warp"
+    if warp:
+        assert not f32, "the warp tangent one launch needs float64 phase builds"
+        b1, m1 = _trim_warp(src1, "phase-1", False)
+        b2, m2 = _trim_warp(src2, "phase-2", True)
+    else:
+        b1, m1 = _trim_thread(src1, "phase-1")
+        b2, m2 = _trim_thread(src2, "phase-2")
+    out = [f"// gradsolve tangent one launch ({'warp' if warp else 'per-thread'}): generated, do not edit", _HEAD]
     out += [f"#define P1_DIM {int(D1)}", f"#define P2_DIM {int(D2)}", f"#define P1_NPARAM {int(P)}", f"#define P1_PW {max(int(P), 1)}",
             f"#define P1_NTAB {int(L)}", f"#define P1_NSROW {int(nsrow)}", f"#define P1_NSRC {int(nsrc)}", f"#define P1_NT {int(nt)}",
             f"#define OLT_R {'float' if f32 else 'double'}", f"#define OLT_F32 {int(bool(f32))}",
-            f"#define OLT_RFFI {'ffi::F32' if f32 else 'ffi::F64'}",
-            "namespace ph1 {", b1, "// ---- remap and its jvp (scalar translation, double) ----",
+            f"#define OLT_RFFI {'ffi::F32' if f32 else 'ffi::F64'}"]
+    if warp:
+        out += ["#ifdef __CUDACC__", "extern __shared__ double gsw_smem[];   // both phases' WarpShared regions", "#endif"]
+    out += ["namespace ph1 {", b1, "// ---- remap and its jvp (scalar translation, double) ----",
             "namespace rm {", "typedef double real;", remap_c, "}  // namespace rm", "}  // namespace ph1"]
     out += [f"#undef {m}" for m in m1]
     out += ["namespace ph2 {", b2, "}  // namespace ph2"] + [f"#undef {m}" for m in m2]
-    out += [_ARGS_TAN, _DRIVER_TAN, _FFI_TAN]
+    out += [_ARGS_TAN, _DRIVER_TAN_WARP if warp else _DRIVER_TAN, _FFI_TAN]
     return "\n".join(out)
 
 
 def _check_phases_tan(h1, h2, same=("P", "L", "nsrow", "nsrc", "nt"), names=("phase-1", "phase-2")):
     if h1.device != h2.device:
         raise ValueError(f"tangent one launch: phase builds on different devices ({h1.device!r}, {h2.device!r})")
+    if _is_warp(h1) != _is_warp(h2):
+        raise ValueError("tangent one launch: both phase builds must have the same layout (both 'warp' or both per-thread)")
     for nm, h in zip(names, (h1, h2)):
-        if _is_warp(h):
-            raise ValueError(f"tangent one launch: the {nm} build must be per-thread (layout='warp' is not supported)")
+        if _is_warp(h) and h.precision != "float64":
+            raise ValueError(f"tangent one launch: the warp layout needs float64 phase builds ({nm} is {h.precision!r})")
         if not h.nt:
             raise ValueError(f"tangent one launch: the {nm} build must be a tangent build (tangents=NT)")
         if (getattr(h.gen, "dt_mode", "") or "") or getattr(h.gen, "shared_primal", False) or getattr(h.gen, "tan_late", False):
             raise ValueError(f"tangent one launch: the {nm} build must not be record / replay / trace, shared_primal or tan_late")
-        if "#define GS_NT_SHARED 1" in h.source:
+        if "#define GS_NT_SHARED 1" in h.source and not _is_warp(h):     # a warp tangent build carries every direction per warp
             raise ValueError(f"tangent one launch: the {nm} build is shared_primal (not supported)")
         if not h.has_saves or not h.live:
             raise ValueError(f"tangent one launch: the {nm} build needs sources= and live=True")
@@ -1062,10 +1228,11 @@ class OneLaunchTanHandle:
         self.key = hashlib.sha1(source.encode()).hexdigest()[:16]
         self.build_info, self.target = info, target
         self.f32 = h1.precision == "float32"
+        self.layout = "warp" if _is_warp(h1) else "thread"
         self.spec = _TanSpec(target=target, device=self.device, D1=self.D1, D2=self.D2, nsrc=self.nsrc, nt=self.nt, f32=self.f32)
 
     def describe(self) -> dict:
-        return dict(layout="thread_tan", key=self.key, device=self.device, D1=self.D1, D2=self.D2, P=self.P, L=self.L, nt=self.nt,
+        return dict(layout="warp_tan" if self.layout == "warp" else "thread_tan", key=self.key, device=self.device, D1=self.D1, D2=self.D2, P=self.P, L=self.L, nt=self.nt,
                     nsrc=self.nsrc, phase_keys=[self.h1.gen.key, self.h2.gen.key], extra_flags=list(self.build_info.get("extra_flags", ())))
 
     def prepare(self, y0, params, *, t0, t_switch, t_end, rtol, atol, dt0=None, dt0_2=None, tab=None, group=None, save_times=None,
@@ -1103,27 +1270,30 @@ class OneLaunchTanHandle:
             rr = {k + "_r": jnp.zeros((0,), f64) for k in ("tab", "tsave", "srctab", "dtab", "dsrctab", "dtsave")}
         return dict(inp, tend=tend, dt02=dt02, dtend=dtend, tmap=tmap, **rr)
 
-    def run(self, inputs, *, max_steps=50000, block=None):
+    def run(self, inputs, *, max_steps=50000, block=None, tol2=1.0):
         """The kernel on prepare()'s inputs. Returns device arrays in the caller's order: S (n, NSAVE, NSRC), dS (NT, n,
         NSAVE, NSRC), yf [D1, n] (phase 2's end state in rows 0..D2-1 for a switching trajectory, NaN below; phase 1's
         otherwise), dyf (NT, n, D1) (likewise), y20 [D2, n] and dy20 (NT, n, D2) (the in-kernel remap and its jvp; NaN where
         phase 2 did not run), n_acc1, n_rej1, status1, n_acc2, n_rej2, status2 [n] (status2 -1: no switch, -2: phase 1
         failed), tstatus1, tstatus2 (NT, n). status1 4: live saves before t0 (NaN in S and dS, as a launch 1 writes them);
-        phase 2 runs (TAN_START_AFTER_SAVES). block: threads per block (default 64). jit-able."""
-        blk = int(block) if block is not None else 64
+        phase 2 runs (TAN_START_AFTER_SAVES). block: threads per block (default 64). tol2 (default 1.0, which changes no bit): phase 2
+        runs at rtol and atol times tol2 (finite, > 0; a ValueError otherwise). Warp layout: block = whole warps, one
+        trajectory per warp (default 32). jit-able."""
+        tol2 = _check_tol2(tol2)
+        blk = int(block) if block is not None else (32 if self.layout == "warp" else 64)
         inputs = C._place_cpu(self.h1, inputs)
         if any(isinstance(v, jax.core.Tracer) for v in inputs.values()):
-            return _run_body_tan(self.spec, inputs, int(max_steps), blk)
+            return _run_body_tan(self.spec, inputs, int(max_steps), blk, tol2)
         with C._on(self.device):
-            return _run_jit_tan(self.spec, int(max_steps), blk)(inputs)
+            return _run_jit_tan(self.spec, int(max_steps), blk, tol2)(inputs)
 
 
 @functools.lru_cache(maxsize=None)
-def _run_jit_tan(spec, max_steps, block):
-    return jax.jit(functools.partial(_run_body_tan, spec, max_steps=max_steps, block=block))
+def _run_jit_tan(spec, max_steps, block, tol2=1.0):
+    return jax.jit(functools.partial(_run_body_tan, spec, max_steps=max_steps, block=block, tol2=tol2))
 
 
-def _run_body_tan(spec, inp, max_steps, block):
+def _run_body_tan(spec, inp, max_steps, block, tol2=1.0):
     n = int(inp["t0"].shape[0])
     ns = int(inp["tsave"].shape[1])
     NT = spec.nt
@@ -1138,7 +1308,7 @@ def _run_body_tan(spec, inp, max_steps, block):
             inp["y0"], inp["p"], inp["t0"], inp["t1"], inp["tend"], inp["dt0"], inp["dt02"], inp["rtol"], inp["atol"], inp["tab"],
             inp["group"], inp["tsave"], inp["srctab"], inp["live"], inp["dy0"], inp["dp"], inp["dtab"], inp["dsrctab"], inp["dtsave"],
             inp["dt1"], inp["dtend"], inp["tmap"], inp["tab_r"], inp["tsave_r"], inp["srctab_r"], inp["dtab_r"], inp["dsrctab_r"],
-            inp["dtsave_r"], max_steps=np.int64(max_steps), block=np.int64(block))
+            inp["dtsave_r"], max_steps=np.int64(max_steps), block=np.int64(block), tol2=np.float64(tol2))
     return dict(S=S, dS=dS, yf=yf, dyf=jnp.transpose(dyf, (0, 2, 1)), y20=y20, dy20=jnp.transpose(dy20, (0, 2, 1)),
                 n_acc1=cnt[0], n_rej1=cnt[1], status1=cnt[2], n_acc2=cnt[3], n_rej2=cnt[4], status2=cnt[5],
                 tstatus1=tst[:NT], tstatus2=tst[NT:])
@@ -1154,7 +1324,7 @@ def build_onelaunch_tan(h1, h2, remap, *, extra_flags=(), fmad=True) -> OneLaunc
     D1, D2, P, L = int(h1.D), int(h2.D), int(h1.P), int(h1.L)
     remap_c = remap if isinstance(remap, str) else remap_tan_source(remap, D1, D2, P, L)
     src = combined_source_tan(h1.source, h2.source, remap_c, D1, D2, P, L, int(h1.nsrow), int(h1.nsrc), int(h1.nt),
-                              f32=h1.precision == "float32")
+                              f32=h1.precision == "float32", layout="warp" if _is_warp(h1) else "thread")
     dev = h1.device
     flags = tuple(extra_flags) if dev != "cpu" else ()
     fm = bool(fmad) if dev != "cpu" else True

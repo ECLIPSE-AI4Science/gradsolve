@@ -7,6 +7,22 @@ follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres
 This file records user-facing library changes per release. Releases before 0.2.1 predate the
 public repository; their entries are kept for reference.
 
+## [0.6.1] - 2026-12-12
+
+### Added
+- `gradsolve.cuda.onelaunch.build_onelaunch_tan` accepts two `layout="warp"` float64 tangent builds: one warp per trajectory carries the
+  solution and every tangent direction through both phases, with the remap and its derivative computed on the lanes between them. Inputs,
+  outputs and `run()` are those of the per-thread tangent one launch; the default block is one warp.
+- `run(..., tol2=1.0)` of the forward and of the tangent one launch: the second phase runs at `rtol` and `atol` times `tol2` (finite and
+  positive; a ValueError otherwise). `tol2=1.0` changes no result.
+- `gradsolve.cuda.tan_hybrid.build_hybrid` (CUDA): a per-thread tangent build and its `layout="warp"` twin in one launch, the chosen
+  trajectories on the warp layout and the others per thread; each trajectory runs its own build's code.
+
+### Changed
+- Tangent builds with `layout="warp"` accept `tan_check` ("componentwise", the default; "last"; "off"), as per-thread tangent builds do.
+  "last" and "off" drop the residual test of the tangent stage solves on the other stages; the test only sets the tangent status, so
+  solutions and tangents are unchanged. The default build is unchanged.
+
 ## [0.6.0] - 2026-12-11
 
 ### Added

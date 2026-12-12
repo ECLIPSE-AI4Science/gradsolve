@@ -314,6 +314,31 @@ _GATE_NEW = "  if (t1 < te && (s1 == 0 || s1 == 4)) {   // 4: live saves before 
 _GATE_OLD = "  if (t1 < te && s1 == 0) {\n"
 
 
+# The generated sources differ from the base commit's by the phase-2 tolerance factor tol2 (a struct field, the phase-2 solver call's tolerances, one
+# FFI attribute) and by nothing else: _undo_tol2 puts the base text back, so the comparisons below still say "nothing else changed".
+_TOL2_BACK = (
+    ("  double tol2;              // phase 2's tolerances are rtol, atol times tol2 (1.0: the same as phase 1's)\n", ""),
+    ("a.rtol[j] * a.tol2, a.atol[j] * a.tol2", "a.rtol[j], a.atol[j]"),
+    ("(R2)(a.rtol[j] * a.tol2), (R2)(a.atol[j] * a.tol2)", "(R2)a.rtol[j], (R2)a.atol[j]"),
+    ("(R)(a.rtol[j] * a.tol2), (R)(a.atol[j] * a.tol2)", "(R)a.rtol[j], (R)a.atol[j]"),
+    ("int64_t s_caller, double tol2) {", "int64_t s_caller) {"),
+    (" a->tol2 = tol2;", ""),
+    ('.Attr<int64_t>("s_caller").Attr<double>("tol2")', '.Attr<int64_t>("s_caller")'),
+    ("int64_t block, int64_t s_caller, double tol2\n", "int64_t block, int64_t s_caller\n"),
+    ("s_caller, tol2);", "s_caller);"),
+    ("int64_t max_steps, int64_t block, double tol2\n", "int64_t max_steps, int64_t block\n"),
+    ("OTRI& tst, int64_t max_steps, double tol2) {", "OTRI& tst, int64_t max_steps) {"),
+    ('.Attr<int64_t>("block").Attr<double>("tol2")', '.Attr<int64_t>("block")'),
+    ("cnt, tst, max_steps, tol2)", "cnt, tst, max_steps)"),
+)
+
+
+def _undo_tol2(text):
+    for new, old in _TOL2_BACK:
+        text = text.replace(new, old)
+    return text
+
+
 def test_two_phase_and_forward_sources_unchanged():
     """The two-phase tangent one-launch generated source equals the base commit's except phase 2's start condition (one line); the forward
     one-launch sources are byte-identical to the base commit's."""
@@ -322,10 +347,10 @@ def test_two_phase_and_forward_sources_unchanged():
     for m in (OL, base):
         assert hasattr(m, "combined_source_tan")
     assert OL.TAN_START_AFTER_SAVES and not hasattr(base, "TAN_START_AFTER_SAVES")
-    a = OL.combined_source_tan(h1.source, h2.source, OL.remap_tan_source(remap, D1, D2, P, L), D1, D2, P, L, NSROW, 3, NT)
+    a = _undo_tol2(OL.combined_source_tan(h1.source, h2.source, OL.remap_tan_source(remap, D1, D2, P, L), D1, D2, P, L, NSROW, 3, NT))
     b = base.combined_source_tan(h1.source, h2.source, base.remap_tan_source(remap, D1, D2, P, L), D1, D2, P, L, NSROW, 3, NT)
     assert a.count(_GATE_NEW) == 1 and b.count(_GATE_OLD) == 1 and a.replace(_GATE_NEW, _GATE_OLD) == b
-    a32 = OL.combined_source_tan(h1.source, h2.source, "/*r*/", D1, D2, P, L, NSROW, 3, NT, f32=True)
+    a32 = _undo_tol2(OL.combined_source_tan(h1.source, h2.source, "/*r*/", D1, D2, P, L, NSROW, 3, NT, f32=True))
     b32 = base.combined_source_tan(h1.source, h2.source, "/*r*/", D1, D2, P, L, NSROW, 3, NT, f32=True)
     assert a32.count(_GATE_NEW) == 1 and a32.replace(_GATE_NEW, _GATE_OLD) == b32
     kw = dict(device="cpu", controller="gravitax", live=True)
@@ -333,9 +358,9 @@ def test_two_phase_and_forward_sources_unchanged():
     g2 = C.build(f2, D2, P, L, norm_idx=[0, 1], sources=src, src_row=NSROW, **kw)
     rc = OL.remap_source(remap, D1, D2, P, L)
     assert rc == base.remap_source(remap, D1, D2, P, L)
-    assert (OL.combined_source(g1.source, g2.source, rc, "thread", D1, D2, P, L, NSROW, 3)
+    assert (_undo_tol2(OL.combined_source(g1.source, g2.source, rc, "thread", D1, D2, P, L, NSROW, 3))
             == base.combined_source(g1.source, g2.source, rc, "thread", D1, D2, P, L, NSROW, 3))
     for nm in ("_HEAD", "_ARGS", "_DRIVER_THREAD", "_DRIVER_THREAD32", "_KERNEL_THREAD", "_DRIVER_WARP", "_FFI", "_ARGS_TAN",
                "_FFI_TAN"):
-        assert getattr(OL, nm) == getattr(base, nm), nm
-    assert OL._DRIVER_TAN.replace(_GATE_NEW, _GATE_OLD) == base._DRIVER_TAN and OL._DRIVER_TAN3.count(_GATE_NEW) == 1
+        assert _undo_tol2(getattr(OL, nm)) == getattr(base, nm), nm
+    assert _undo_tol2(OL._DRIVER_TAN).replace(_GATE_NEW, _GATE_OLD) == base._DRIVER_TAN and OL._DRIVER_TAN3.count(_GATE_NEW) == 1

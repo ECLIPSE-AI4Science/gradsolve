@@ -113,7 +113,8 @@ def test_refusals():
         C.build(_lin, D, 3, tan_check="off", **_GRAVITAX)                      # forward build
     with pytest.raises(ValueError, match="homogeneous linear"):
         _build(2, f=_nonlin, tan_field="matvec")
-    with pytest.raises(ValueError, match="tan_check"):
-        _build(2, layout="warp", warp_field="code", tan_check="off")
+    with pytest.raises(ValueError, match="tan_check"):                         # a warp build takes tan_check,
+        _build(2, layout="warp", warp_field="code", tan_check="off", tan_field="matvec")    # never the per-thread tan_field
+    assert _build(2, layout="warp", warp_field="code", tan_check="off").source.count("gswt_rowres_tan(") == 1   # the definition only
     with pytest.raises(ValueError):
         _cg.emit_tangent_stages_opt("some", "code")

@@ -245,8 +245,8 @@ def build(f_jax, D, P, L=0, *, controller="gradsolve", norm_idx=None, psi_guard=
     step and its state tangent is held at zero (dy0 of that direction is not used); the saves of such steps still
     get the moving-save, table and parameter terms of the source tangent. The primal (y, step counts, S) is bitwise
     that of the build without the option; with every start at -inf so are the tangents (CPU).
-    ``tan_check`` / ``tan_field`` (per-thread tangent builds; opt-in; defaults "componentwise" / "code"
-    leave the source unchanged): ``tan_check="last"`` runs the componentwise residual test of the tangent stage solves on
+    ``tan_check`` / ``tan_field`` (tangent builds; opt-in; defaults "componentwise" / "code" leave the source unchanged;
+    ``layout="warp"`` builds take ``tan_check`` only): ``tan_check="last"`` runs the componentwise residual test of the tangent stage solves on
     stage 8 only, ``"off"`` on none (outputs unchanged while no test fails; the tangent status loses its failure
     flags). ``tan_field="matvec"`` forms the tangent stage field as J(t_i) Yd_i + Jd(t_i) Y_i from jac_slots /
     jac_slots_dot and lu_matvec, once per distinct stage time (stages 5-8 share t + h), instead of eight field_dot

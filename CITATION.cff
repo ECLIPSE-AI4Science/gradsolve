@@ -4,8 +4,8 @@ message: >-
   preferred-citation.
 title: gradsolve
 type: software
-version: 0.6.0
-date-released: 2026-12-11
+version: 0.6.1
+date-released: 2026-12-12
 authors:
   - family-names: "Spurio Mancini"
     given-names: Alessio

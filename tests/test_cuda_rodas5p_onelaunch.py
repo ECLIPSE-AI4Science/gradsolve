@@ -83,7 +83,7 @@ def _np(x):
     return np.asarray(x)
 
 
-def _chain(h1, h2, d, y20_own):
+def _chain(h1, h2, d, y20_own, tol2=1.0):
     """The two-launch chain: launch 1 to t1 on every save, the JAX remap, launch 2 from y20_own (the one launch's own
     remap) where the trajectory switches; merge rule t_save <= t1 from launch 1."""
     t1 = np.minimum(d["tsw"], d["t_end"])
@@ -96,7 +96,8 @@ def _chain(h1, h2, d, y20_own):
     y20_jax = np.asarray(jax.vmap(remap)(jnp.asarray(t1), jnp.asarray(yf1.T), jnp.asarray(d["params"]), jnp.asarray(tabg)))
     sw = t1 < d["t_end"]
     y2s = np.where(sw[:, None], y20_own, 1.0)               # non-switching rows: any finite start, never compared
-    i2 = C.prepare_device(h2, jnp.asarray(y2s), jnp.asarray(d["params"]), t0=jnp.asarray(t1), t1=d["t_end"], **common)
+    common2 = dict(common, rtol=d["rtol"] * tol2, atol=d["atol"] * tol2)       # launch 2 at the one launch's phase-2 tolerances
+    i2 = C.prepare_device(h2, jnp.asarray(y2s), jnp.asarray(d["params"]), t0=jnp.asarray(t1), t1=d["t_end"], **common2)
     yf2, na2, nr2, st2, S2 = (_np(x) for x in C.run(h2, i2, max_steps=20000, block=32)[:5])
     own1 = d["tsave"][d["group"]] <= t1[:, None]            # (n, NS): launch 1 owns these saves
     S = np.where(own1[..., None] | ~sw[:, None, None], S1, S2)
@@ -246,3 +247,36 @@ def test_phase_two_stops_at_t_stop2(data, layout, precision):
     assert (late & live).sum() > 0 and np.all(np.isnan(o["S"][late & live])) and np.all(o["S"][late & ~live] == 0)
     early = (ts <= t1[:, None]) | ~sw[:, None]
     assert np.array_equal(o["S"][early], ref["S"][early], equal_nan=True)
+
+
+def test_tol2_scales_phase_two_only(data):
+    """tol2 (run argument): phase 2 at rtol, atol times tol2. 1.0 changes no bit; 0.1 leaves phase 1 and its saves bitwise and
+    makes phase 2 bitwise a launch 2 started from the same remapped state at the scaled tolerances."""
+    h1, h2 = _builds()
+    oh = OL.build_onelaunch(h1, h2, remap)
+    base = _one(oh, data)
+    same = _one(oh, data, tol2=1.0)
+    for k in base:
+        assert np.array_equal(base[k], same[k], equal_nan=True), k
+    o = _one(oh, data, tol2=0.1)
+    c = _chain(h1, h2, data, o["y20"].T, tol2=0.1)
+    sw = c["sw"]
+    assert np.array_equal(o["n_acc1"], base["n_acc1"]) and np.array_equal(o["n_rej1"], base["n_rej1"])
+    own = c["own1"] | ~sw[:, None]
+    assert np.array_equal(o["S"][own], base["S"][own], equal_nan=True)
+    assert np.array_equal(o["n_acc2"][sw], c["na2"][sw]) and np.array_equal(o["n_rej2"][sw], c["nr2"][sw])
+    assert np.array_equal(o["S"], c["S"], equal_nan=True)
+    assert np.all(o["n_acc2"][sw] >= base["n_acc2"][sw]) and np.any(o["n_acc2"][sw] > base["n_acc2"][sw])
+
+
+@pytest.mark.parametrize("bad", [0.0, -1.0, float("nan"), float("inf"), -float("inf")])
+def test_tol2_rejects_invalid(data, bad):
+    """tol2 multiplies rtol and atol of phase 2: zero, negative or non-finite values raise a ValueError before any launch."""
+    h1, h2 = _builds()
+    oh = OL.build_onelaunch(h1, h2, remap)
+    inp = oh.prepare(jnp.asarray(data["y0"]), jnp.asarray(data["params"]), t0=0.0, t_switch=jnp.asarray(data["tsw"]),
+                     t_end=data["t_end"], rtol=data["rtol"], atol=data["atol"], tab=jnp.asarray(data["tab"]),
+                     group=jnp.asarray(data["group"]), save_times=jnp.asarray(data["tsave"]), srctab=jnp.asarray(data["srctab"]),
+                     live=jnp.asarray(data["live"]))
+    with pytest.raises(ValueError, match="tol2"):
+        oh.run(inp, max_steps=20000, tol2=bad)

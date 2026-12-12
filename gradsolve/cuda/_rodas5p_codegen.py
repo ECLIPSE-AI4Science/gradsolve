@@ -1998,13 +1998,13 @@ def generate(pieces: Pieces, D: int, P: int, L: int = 0, *, controller: str = "g
         src = _warp_source(src, pieces, D, rc, residual_stages, warp_field == "matvec",
                            (y_used if dense_prune else tuple(range(D))) if saves is not None else (),
                            saves is not None, nt=nt,
-                           ds_f32=bool(nt and saves is not None and src_dtype == "float32" and not f32))
+                           ds_f32=bool(nt and saves is not None and src_dtype == "float32" and not f32), tan_check=tan_check)
         if nt:            # the warp tangent kernel takes the shared-primal mapping's I/O (one item per trajectory)
             shared_primal = True
     if tan_check != "componentwise" or tan_field != "code":     # opt-in, see emit_tangent_stages_opt
-        if not nt or layout != "thread" or dt_mode or mutate or tan_diag or tan_errnorm:
-            raise ValueError("tan_check / tan_field are options of per-thread tangent builds (tangents > 0): no "
-                             "layout='warp', record / replay / trace, mutate, tan_diag or tan_errnorm")
+        if not nt or (layout != "thread" and tan_field != "code") or dt_mode or mutate or tan_diag or tan_errnorm:
+            raise ValueError("tan_check / tan_field are options of tangent builds (tangents > 0; layout='warp' takes "
+                             "tan_check only): no record / replay / trace, mutate, tan_diag or tan_errnorm")
         if tan_field == "matvec" and warp_linear is not True:
             raise ValueError("tan_field='matvec' needs a right-hand side homogeneous linear in y "
                              "(warp_linear=True from rhs_linear_in_y)")
@@ -2589,7 +2589,7 @@ def _warp_block(pieces, D: int, rc: int, stages, matvec: bool, y_used, has_saves
 
 
 def _warp_source(src: str, pieces, D: int, rc: int, stages, matvec: bool, y_used, has_saves: bool,
-                 nt: int = 0, ds_f32: bool = False) -> str:
+                 nt: int = 0, ds_f32: bool = False, tan_check: str = "componentwise") -> str:
     """Insert the warp-cooperative block before the per-thread kernel, route the CPU loop over
     trajectories through its host emulation and the CUDA launch through rodas5p_warp_kernel. With
     tangents (nt > 0) the block is the tangent one and the host call is the shared-primal loop's."""
@@ -2600,7 +2600,7 @@ def _warp_source(src: str, pieces, D: int, rc: int, stages, matvec: bool, y_used
                                f"{anchor[:60]!r}")
     blk = _warp_block(pieces, D, rc, stages, matvec, y_used, has_saves)
     if nt:
-        blk = _warp_tan_block(blk, matvec, ds_f32)
+        blk = _warp_tan_block(blk, matvec, ds_f32, tan_check)
     # tangent builds: the per-thread kernel (never launched) is left out of the CUDA build (nvcc time)
     src = src.replace(_WARP_ANCHOR, blk + (_WARP_ANCHOR.replace("#ifdef __CUDACC__", "#if defined(__CUDACC__) && "
                                                                  "!GS_LAYOUT_WARP") if nt else _WARP_ANCHOR))
@@ -2671,10 +2671,14 @@ def emit_warp_dense4() -> str:
     return "\n".join(lines)
 
 
-def emit_warp_tan_stages(matvec: bool) -> str:
+def emit_warp_tan_stages(matvec: bool, tan_check: str = "componentwise") -> str:
     """The eight tangent stages of gswt_step and yd_next as warp phases, every direction at once. Same
     coefficients and expressions as emit_tangent_stages (checked solves); the field is field_dot on lanes
-    0..GS_NT-1 (code) or J(t_i) Yd_i + Jd(t_i) Y_i over rows (matvec)."""
+    0..GS_NT-1 (code) or J(t_i) Yd_i + Jd(t_i) Y_i over rows (matvec). tan_check as emit_tangent_stages_opt:
+    "componentwise" (default: every stage's residual test, the source unchanged), "last" (stage 8 only) or "off"
+    (none); the test sets only the direction's tangent status, never a value."""
+    if tan_check not in TAN_CHECKS:
+        raise ValueError(f"tan_check must be one of {TAN_CHECKS}, got {tan_check!r}")
     A, C, b = _r5._A_STORED, _r5._C_STORED, _r5._B_STORED
     c, dd = _r5.RODAS5P_C, _r5.RODAS5P_D
     _, kidx = warp_stage_times()
@@ -2728,6 +2732,8 @@ def emit_warp_tan_stages(matvec: bool) -> str:
             out += body + [f"        sh->rhst[k][d] = ({fexpr}{tail}) - mu;"]
         out += ["      }", "  GSW_END"]
         out += ["  GSW_LANES", f"    if (lane < GS_NT) lu_solve(sh->v, sh->rhst[lane], sh->ud[lane][{i}]);", "  GSW_END"]
+        if not (tan_check == "componentwise" or (tan_check == "last" and i == S - 1)):
+            continue
         out += ["  {",
                 "  int okv[GS_NT], flv[GS_NT];",
                 "  for (int k = 0; k < GS_NT; ++k) { okv[k] = 1; flv[k] = 0; }",
@@ -2759,7 +2765,7 @@ def emit_warp_tan_stages(matvec: bool) -> str:
     return "\n".join(out)
 
 
-def _warp_tan_block(blk: str, matvec: bool, ds_f32: bool) -> str:
+def _warp_tan_block(blk: str, matvec: bool, ds_f32: bool, tan_check: str = "componentwise") -> str:
     """The filled forward warp block turned into the tangent one: vm also without a residual test, the tangent
     members of WarpShared, and the stepper / solve core / kernel / launch section replaced by
     rodas5p_warp_tan.cu.in (with its own launch setup: internal linkage, opt-in on every launch)."""
@@ -2776,7 +2782,7 @@ def _warp_tan_block(blk: str, matvec: bool, ds_f32: bool) -> str:
     tan = _WARP_TAN_BLOCK.read_text()
     fills = (("@GSWT_DEFINES@", f"#define GSWT_MATVEC {1 if matvec else 0}"),
              ("@GSWT_DENSE4@", emit_warp_dense4()),
-             ("@GSWT_STAGES@", emit_warp_tan_stages(matvec)))
+             ("@GSWT_STAGES@", emit_warp_tan_stages(matvec, tan_check)))
     for tok, val in fills:
         tan = tan.replace(tok, val)
     left = [tok for tok, _ in fills if tok in tan]
