@@ -66,7 +66,7 @@ def test_lu_solve_w_agrees_with_per_stage_solve():
 def test_same_steps_as_the_host_recorder():
     t0, t1, rtol, atol = 0.0, 40.0, 1e-6, 1e-10
     yf, _, n_acc, n_rej = record_rodas5p(robertson, np.asarray(Y0_ROB), np.asarray(P_ROB), t0, t1,
-                                         rtol=rtol, atol=atol, recorder="host")
+                                         rtol=rtol, atol=atol, recorder="host", start_restart=False)
     r = jax.jit(lambda: rodas5p_solve_saveat(robertson, t0, Y0_ROB, jnp.array([t1]), P_ROB,
                                              rtol=rtol, atol=atol, solve_w=None))()
     assert int(r.status) == 0

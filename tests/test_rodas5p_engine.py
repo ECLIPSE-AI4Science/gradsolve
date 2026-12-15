@@ -3,7 +3,7 @@
 Asserts: engine="rodas5p_replay" is accepted by solve() and grad_closure(); grad wrt params, y0
 and (y0, params) on a nonlinear stiff field checked against finite differences; saveat dense
 output + dense grad; rejected_steps are propagated (non-zero on a genuinely rejecting dense run);
-precision='float32' raises (the general-RHS recorder is f64-only, like vern7_replay); remat=True
+precision='float32' runs the record and the replay in float32 (tests/test_f32_general_replay.py has the accuracy checks); remat=True
 routes and matches remat=False; the engine is registered/re-exported/discoverable; .route
 observability; and choose_engine/DECISION_MAP name rodas5p_replay only for stiff
 gradient cells beyond the fused kernel (dim > NVAR_CEILING, or the gate-off/no-field
@@ -14,7 +14,6 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 
 import gradsolve
 import gradsolve.api as api
@@ -223,9 +222,9 @@ def test_grad_closure_rodas5p_replay_saveat_is_differentiable():
     np.testing.assert_allclose(g, fd, rtol=1e-4, atol=1e-6)
 
 
-# --- precision f32 rejected (general-RHS recorder is f64-only) ------------------------
+# --- precision f32 (device recorder in float32, replay in float32) --------------------
 
-def test_rodas5p_replay_rejects_float32():
-    with pytest.raises(ValueError, match="float32"):
-        gradsolve.grad_closure(_StiffDecay(), Y0, P0, engine="rodas5p_replay",
-                             precision="float32")
+def test_rodas5p_replay_float32_runs_in_float32():
+    closure = gradsolve.grad_closure(_StiffDecay(), Y0, P0, engine="rodas5p_replay", precision="float32")
+    out = closure(jnp.asarray(P0, dtype=jnp.float32))
+    assert out.dtype == jnp.float32 and bool(jnp.all(jnp.isfinite(out)))

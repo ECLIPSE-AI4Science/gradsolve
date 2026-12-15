@@ -22,10 +22,15 @@ try:
 except Exception:  # pragma: no cover - jax is a required dependency, always importable
     pass
 
-__version__ = "0.6.1"
+__version__ = "0.7.0"
 
 # Routed public API (imported last: api.py pulls in the engine roster, which needs x64 set).
-from gradsolve.api import grad_closure, solve  # noqa: E402
+from gradsolve.api import (  # noqa: E402
+    grad_closure,
+    solve,
+    solve_sensitivity,
+    step_order,
+)
 
 
 def register_jax_field(name, f_jax, dim, n_params, *, stiff=False):
@@ -42,4 +47,4 @@ def register_jax_field(name, f_jax, dim, n_params, *, stiff=False):
     return _impl(name, f_jax, dim, n_params, stiff=stiff)
 
 
-__all__ = ["solve", "grad_closure", "register_jax_field"]
+__all__ = ["solve", "solve_sensitivity", "step_order", "grad_closure", "register_jax_field"]

@@ -36,6 +36,7 @@ from gradsolve.solvers import (
     vern7_replay as _vern7_replay_mod,  # name="vern7_replay" (opt-in)
 )
 from gradsolve.solvers.dense import validate_saveat
+from gradsolve.warp import forward_sensitivity as _forward_sensitivity
 from gradsolve.warp import fused_backward as _fused_backward
 from gradsolve.warp import warp_ode, warp_rosenbrock
 from gradsolve.warp import warp_replay as _warp_replay
@@ -81,6 +82,22 @@ def _spec(mod) -> EngineSpec:
     )
 
 
+def _cuda_rodas5p_mod():
+    from gradsolve.cuda import cuda_rodas5p as _cr
+
+    return _cr
+
+
+def _on_gpu(device) -> bool:
+    return str(device).startswith(("cuda", "gpu"))
+
+
+def _cuda_rodas5p_solve(problem, y0, params, *, rtol, atol, device):
+    """api.solve adapter: the problem-built cuda_rodas5p solve, status returned, not raised."""
+    return _cuda_rodas5p_mod().solve(problem, y0, params, rtol=rtol, atol=atol,
+                                     device="cuda" if _on_gpu(device) else "cpu", check=False)
+
+
 ENGINE_REGISTRY: dict[str, EngineSpec] = {
     "fixed_step_tsit5": _spec(fixed_step_tsit5),
     # General-RHS nonstiff record-and-replay (the reference implementation) — the routed
@@ -119,6 +136,12 @@ ENGINE_REGISTRY: dict[str, EngineSpec] = {
     # by default; enable with ``dispatch.CUDA_ROSENBROCK23_ENABLED = True`` or by naming the
     # engine explicitly (``engine="cuda_rosenbrock23"``).
     "cuda_rosenbrock23": _spec(cuda_rosenbrock23),
+    # Forward-only hand-CUDA Rodas5P (any f_jax the scalar translator accepts). Auto-routed for stiff,
+    # dim <= 8, requested rtol <= 1e-5 on a GPU (dispatch.CUDA_RODAS5P_*); api.solve checks the
+    # translation with the parameters and falls back when it fails.
+    "cuda_rodas5p": EngineSpec(name="cuda_rodas5p", supports=lambda problem: _cuda_rodas5p_mod().supports(problem),
+                               solve=lambda problem, y0, params, *, rtol, atol, device: _cuda_rodas5p_solve(
+                                   problem, y0, params, rtol=rtol, atol=atol, device=device)),
     # Named, OVERRIDE-ONLY fused-backward reverse engine. NOT a
     # choose_engine/'auto' target — it is reachable only by explicit engine= override
     # (the fused stiff backward is conditioning-sensitive and no faster than the
@@ -130,6 +153,28 @@ ENGINE_REGISTRY: dict[str, EngineSpec] = {
         solve=warp_rosenbrock.solve,
         reverse=_fused_backward.fused_rosenbrock_grad_closure,
     ),
+    # Opt-in forward-sensitivity gradient engines: integrate the state and its parameter
+    # derivatives together in one augmented fused-kernel launch (no recorded mesh, no
+    # backward pass). NOT auto-routing targets (choose_engine never returns them; see
+    # dispatch.FUSED_TANGENT_MAX_PARAMS) and NOT in _F32_CAPABLE (the closure is float64).
+    # The forward solve is a plain fused Verner 7 forward; the gradient is the custom_vjp
+    # tangent closure. "fused_tangent" runs one dim-D*(1+P) solve; "fused_tangent_split"
+    # runs one dim-2D solve per parameter column (fewer live registers per thread, more
+    # launches). Reachable by engine="fused_tangent" / "fused_tangent_split" in grad_closure.
+    "fused_tangent": EngineSpec(
+        name="fused_tangent",
+        supports=warp_ode.supports,
+        solve=functools.partial(warp_ode.solve, tableau="vern7"),
+        reverse=functools.partial(_forward_sensitivity.make_tangent_grad_closure,
+                                  split=False),
+    ),
+    "fused_tangent_split": EngineSpec(
+        name="fused_tangent_split",
+        supports=warp_ode.supports,
+        solve=functools.partial(warp_ode.solve, tableau="vern7"),
+        reverse=functools.partial(_forward_sensitivity.make_tangent_grad_closure,
+                                  split=True),
+    ),
 }
 
 
@@ -137,7 +182,8 @@ ENGINE_REGISTRY: dict[str, EngineSpec] = {
 # Routing helpers
 # ---------------------------------------------------------------------------
 
-def _resolve_engine(problem, engine, *, batch_n, accuracy_target, need_grad) -> str:
+def _resolve_engine(problem, engine, *, batch_n, accuracy_target, need_grad, rtol=None,
+                    device=None, cuda_rodas5p_enabled=None) -> str:
     if engine != "auto":
         if engine not in ENGINE_REGISTRY:
             raise ValueError(
@@ -150,6 +196,9 @@ def _resolve_engine(problem, engine, *, batch_n, accuracy_target, need_grad) -> 
         need_grad=need_grad,
         batch_n=batch_n,
         accuracy_target=accuracy_target,
+        rtol=rtol,
+        gpu=_on_gpu(device),
+        cuda_rodas5p_enabled=cuda_rodas5p_enabled,
     )
 
 
@@ -261,21 +310,24 @@ def _ensure_fused_field(problem, params, fused, reasons: list) -> None:
 # entry points (this predates saveat): in grad_closure() "warp_ode"/"warp_rosenbrock" name
 # the record-and-replay reverse lanes, which are dense-capable.
 _SAVEAT_INCAPABLE_SOLVE = frozenset({
-    "diffrax", "cuda_tsit5", "cuda_rosenbrock23",
+    "diffrax", "cuda_tsit5", "cuda_rosenbrock23", "cuda_rodas5p",
     "warp_rosenbrock", "fused_rosenbrock_backward",
 })
 _SAVEAT_INCAPABLE_GRAD = frozenset({
-    "diffrax", "cuda_tsit5", "cuda_rosenbrock23", "fused_rosenbrock_backward",
+    "diffrax", "cuda_tsit5", "cuda_rosenbrock23", "cuda_rodas5p", "fused_rosenbrock_backward",
+    "fused_tangent", "fused_tangent_split",
 })
 
 
 # --- f32 capability -------------------------------------------------------
-# f32 is scoped to the REGISTERED WARP FIELD route (warp record -> JAX replay), nonstiff and
-# stiff. The general-RHS host recorder (gradsolve/solvers/tsit5_replay.py) is hard-coded f64
-# throughout, and the fixed scans/diffrax are driven at whatever dtype the caller supplies —
-# none of them can honour an f32 request, so they raise rather than return f64 under an f32
-# label.
-_F32_CAPABLE = frozenset({"warp_ode", "warp_vern7", "warp_replay", "warp_rosenbrock"})
+# f32 is available on the REGISTERED WARP FIELD route (warp record -> JAX replay), nonstiff and
+# stiff, and on the three general-RHS record-and-replay lanes (tsit5_replay, vern7_replay,
+# rodas5p_replay), whose mesh is then recorded in float32 by the device recorder
+# (gradsolve/solvers/record_jax.py) and replayed in float32. The fixed scans and diffrax are
+# driven at whatever dtype the caller supplies — they cannot honour an f32 request, so they raise
+# rather than return f64 under an f32 label.
+_F32_CAPABLE = frozenset({"warp_ode", "warp_vern7", "warp_replay", "warp_rosenbrock",
+                          "tsit5_replay", "vern7_replay", "rodas5p_replay"})
 
 
 def _reject_incapable_precision(name: str, precision: str) -> None:
@@ -287,9 +339,10 @@ def _reject_incapable_precision(name: str, precision: str) -> None:
     if name not in _F32_CAPABLE:
         raise ValueError(
             f"precision='float32' is not supported on lane {name!r}: the f32 adjoint is "
-            "scoped to the registered Warp field route (warp record -> JAX replay), "
-            "nonstiff and stiff. The general-RHS recorder is float64 throughout. Use a "
-            "registered field, or precision='float64'."
+            "available on the registered Warp field route (warp record -> JAX replay) and on "
+            "the general-RHS record-and-replay lanes (tsit5_replay, vern7_replay, "
+            "rodas5p_replay). The fixed scans and diffrax run at the dtype you pass. Use one of "
+            "those lanes, or precision='float64'."
         )
 
 
@@ -313,7 +366,7 @@ def solve(
     params,
     *,
     saveat=None,
-    saveat_dense: bool = False,
+    saveat_dense: Optional[bool] = None,
     engine: str = "auto",
     fused: "str | bool" = "auto",
     rtol: float = 1e-6,
@@ -347,13 +400,19 @@ def solve(
         unregistered one. The remaining final-state-only engines (``'warp_rosenbrock'``,
         ``cuda_tsit5``, ``diffrax``) named explicitly with ``saveat`` set raise
         ``ValueError``. ``None`` (default) returns the final state only.
-    saveat_dense : bool, default False
-        Opt in to the method's own continuous extension instead of bracket-and-re-step, which
-        deletes the one extra solver step per requested time. Implemented only on
-        ``rodas5p_replay`` (order 4), because it needs a published interpolant for
-        the method; requesting it on any other engine raises. Requires ``saveat``. The
-        polynomial is less accurate than a genuine re-step at matched mesh -- both well
-        inside the record tolerance -- so the default is ``False``.
+    saveat_dense : bool or None, default None
+        How the states at the ``saveat`` times are computed. ``None`` (default) takes each
+        lane's own rule: the Tsit5 lanes (``warp_ode``, ``warp_replay``, ``tsit5_replay``)
+        evaluate the accepted step's Tsitouras (2011) order-4 continuous extension from its
+        stage vectors, with no extra field evaluation; ``rodas5p_replay``, the Vern7 lanes,
+        ``warp_rosenbrock`` and the fixed-step lanes re-step one solver step from the left node
+        to each save time. ``True`` asks for the continuous extension: the Tsit5 lanes and
+        ``rodas5p_replay`` (its own order-4 extension) have one, and any other engine raises,
+        because a generic interpolant is not offered as a substitute. ``False`` re-steps on
+        every lane, which reproduces the 0.6.x saves. A re-step is a fifth-order solve to the
+        save time and the extension is fourth order; both are accurate to the order of the
+        tolerance, and the extension costs six field evaluations fewer per save. Requires
+        ``saveat``.
     engine : str, default 'auto'
         ``'auto'`` (route via ``choose_engine``) or a canonical engine name
         (``'tsit5_replay'``, ``'rodas5p_replay'``, ``'diffrax'``, ``'warp_ode'``,
@@ -402,8 +461,20 @@ def solve(
     _ensure_fused_field(problem, params, fused, reasons)
 
     name = _resolve_engine(
-        problem, engine, batch_n=batch_n, accuracy_target=accuracy_target, need_grad=False
+        problem, engine, batch_n=batch_n, accuracy_target=accuracy_target, need_grad=False,
+        rtol=rtol, device=device,
     )
+    # The cuda_rodas5p row needs an f_jax the scalar translator accepts; checked here, where the
+    # parameters are known. When it does not translate, the request takes the route it had before.
+    if engine == "auto" and name == "cuda_rodas5p" and not (
+            ENGINE_REGISTRY["cuda_rodas5p"].supports(problem)
+            and _cuda_rodas5p_mod().translatable(problem, params)):
+        name = _resolve_engine(
+            problem, engine, batch_n=batch_n, accuracy_target=accuracy_target, need_grad=False,
+            rtol=rtol, device=device, cuda_rodas5p_enabled=False,
+        )
+        reasons.append("engine-does-not-support-problem"
+                       if not ENGINE_REGISTRY["cuda_rodas5p"].supports(problem) else "rhs-not-translatable")
     # If the chosen engine doesn't support this problem (e.g. warp absent on CPU,
     # or warp_rosenbrock called on a non-stiff problem), fall back (_fallback).
     spec = ENGINE_REGISTRY.get(name)
@@ -443,21 +514,38 @@ def _route_reverse(problem, engine, *, batch_n, accuracy_target):
     return name, reasons
 
 
+#: Lanes whose saves default to the method's continuous extension (Tsit5, Tsitouras 2011,
+#: order 4) when saveat_dense is None.
+_TSIT5_DENSE_LANES = frozenset({"warp_ode", "warp_replay", "tsit5_replay"})
+#: Lanes that have a published continuous extension at all (saveat_dense=True is accepted).
+_SAVEAT_DENSE_CAPABLE = _TSIT5_DENSE_LANES | {"rodas5p_replay"}
+
+
 def _reject_incapable_saveat_dense(name: str) -> None:
-    """saveat_dense needs a PUBLISHED continuous extension for the method, so it is a
-    per-lane capability, not a generic one. Only rodas5p_replay has one (order 4); a
-    generic interpolant is not offered as a substitute, because its interior error can
-    exceed the record tolerance on adaptive meshes (see gradsolve/solvers/dense.py)."""
-    if name != "rodas5p_replay":
+    """saveat_dense=True needs a PUBLISHED continuous extension for the method, so it is a
+    per-lane capability, not a generic one: Tsit5 (warp_ode, warp_replay, tsit5_replay) and
+    Rodas5P (rodas5p_replay) have one, both order 4. A generic interpolant is not offered as a
+    substitute, because its interior error can exceed the record tolerance on adaptive meshes
+    (see gradsolve/solvers/dense.py)."""
+    if name not in _SAVEAT_DENSE_CAPABLE:
         raise ValueError(
-            f"saveat_dense=True is implemented only on the 'rodas5p_replay' lane, which has a "
-            f"published continuous extension; engine {name!r} has none, and a generic "
+            f"saveat_dense=True needs a published continuous extension; engine {name!r} has "
+            f"none (lanes with one: {sorted(_SAVEAT_DENSE_CAPABLE)}), and a generic "
             "interpolant is not offered as a substitute (see gradsolve/solvers/dense.py). "
-            "Use engine='rodas5p_replay', or drop saveat_dense for the re-step path.")
+            "Use one of those engines, or pass saveat_dense=False for the re-step path.")
+
+
+def _lane_dense(name: str, saveat_dense) -> bool:
+    """Resolve the tri-state saveat_dense for lane ``name``: None takes the lane's own rule
+    (the continuous extension on the Tsit5 lanes, re-step elsewhere); True and False are
+    explicit. A True on a lane without an extension is rejected before this is called."""
+    if saveat_dense is None:
+        return name in _TSIT5_DENSE_LANES
+    return bool(saveat_dense)
 
 
 def _solve_saveat(problem, y0, params, *, saveat, engine, rtol, atol, device, batch_n,
-                  accuracy_target, saveat_dense=False) -> SolveResult:
+                  accuracy_target, saveat_dense=None) -> SolveResult:
     """Forward solve with dense output — ``solve(..., saveat=ts)``.
 
     Runs the dense-capable JAX scan/replay lane eagerly and packages ``y_saved``/``ts_saved``
@@ -486,8 +574,9 @@ def _solve_saveat(problem, y0, params, *, saveat, engine, rtol, atol, device, ba
         if spec.supports(problem):
             if saveat_dense:
                 _reject_incapable_saveat_dense(engine)
+            kw = {"dense": _lane_dense(engine, saveat_dense)} if engine == "warp_ode" else {}
             res = spec.solve(problem, y0, params, rtol=rtol, atol=atol, device=device,
-                             saveat=ts)
+                             saveat=ts, **kw)
             res.solver = engine
             return _stamp_route(res, engine, engine, [])
 
@@ -495,6 +584,7 @@ def _solve_saveat(problem, y0, params, *, saveat, engine, rtol, atol, device, ba
         problem, engine, batch_n=batch_n, accuracy_target=accuracy_target)
     if saveat_dense:
         _reject_incapable_saveat_dense(name)
+    dense = _lane_dense(name, saveat_dense)
 
     def _done(y_final, ys, n_acc, lane, rejected=None):
         return _stamp_route(_dense_result(y_final, ys, ts, n_acc, lane, rejected=rejected),
@@ -506,7 +596,7 @@ def _solve_saveat(problem, y0, params, *, saveat, engine, rtol, atol, device, ba
                 _yw, n_acc, dts = _warp_replay.record(
                     problem, y0, params, rtol=rtol, atol=atol, device=device)
                 y_final, ys = _warp_replay.replay_solve_saveat_jax(
-                    problem, y0, params, dts, ts)
+                    problem, y0, params, dts, ts, dense=dense)
                 return _done(y_final, ys, n_acc, "warp_replay")
             except (IndexError, KeyError, ValueError, TypeError) as exc:
                 # Same catch, same reason vocabulary as grad_closure's warp_replay branch:
@@ -526,7 +616,8 @@ def _solve_saveat(problem, y0, params, *, saveat, engine, rtol, atol, device, ba
     if name == "tsit5_replay":
         _yf, dts, n_acc = record_tsit5_jax(
             problem.f_jax, y0, params, problem.t0, problem.t1, rtol=rtol, atol=atol)
-        y_final, ys = _warp_replay.replay_solve_saveat_jax(problem, y0, params, dts, ts)
+        y_final, ys = _warp_replay.replay_solve_saveat_jax(problem, y0, params, dts, ts,
+                                                           dense=dense)
         return _done(y_final, ys, n_acc, "tsit5_replay")
 
     if name == "vern7_replay":
@@ -548,8 +639,8 @@ def _solve_saveat(problem, y0, params, *, saveat, engine, rtol, atol, device, ba
         from gradsolve.solvers.rodas5p_replay import record_rodas5p
         from gradsolve.solvers.rodas5p_step import rodas5p_advance
         _yf, dts, n_acc, n_rej = record_rodas5p(
-            problem.f_jax, y0, params, problem.t0, problem.t1, rtol=rtol, atol=atol)
-        if saveat_dense:
+            problem.f_jax, y0, params, problem.t0, problem.t1, rtol=rtol, atol=atol, start_restart=True)
+        if dense:
             from gradsolve.solvers.dense import validate_dense_thetas, vmap_saveat_dense
             from gradsolve.solvers.rodas5p_step import (
                 rodas5p_dense_eval,
@@ -592,6 +683,83 @@ def _dense_result(y_final, ys, ts, accepted, solver, rejected=None) -> SolveResu
 
 
 # ---------------------------------------------------------------------------
+# Public API: solve_sensitivity()
+# ---------------------------------------------------------------------------
+
+def solve_sensitivity(problem, y0, params, *, rtol, atol, device=None, tableau="tsit5",
+                      saveat=None, outputs="device", split=False, order=None,
+                      saveat_dense: Optional[bool] = None):
+    """Final state and its parameter sensitivities from one fused kernel launch.
+
+    Integrates ``y`` together with ``S = dy/dp`` (the variational equations, one forward-mode
+    tangent of ``problem.f_jax`` per parameter) as one augmented system in the fused explicit
+    Warp kernel. The step-size controller sees the state block only, so the accepted steps
+    are those of the plain forward solve and ``S`` is the exact derivative of that discrete
+    solution (the quantity the record-and-replay gradient differentiates), without a recorded
+    mesh or a backward pass.
+
+    Parameters
+    ----------
+    problem, y0, params, rtol, atol, device, tableau, saveat
+        As for :func:`solve`; ``y0`` is ``(n, D)``, ``params`` is ``(n, P)``, ``tableau`` is
+        ``'tsit5'`` or ``'vern7'``. ``device=None`` (default) runs the launch on the device of JAX
+        inputs, and on ``'cuda'`` for NumPy inputs (``'cpu'`` runs the same kernel on the host); an explicit
+        ``device`` that disagrees with the device of JAX inputs raises ``ValueError``. The problem must be nonstiff with an ``f_jax`` the fused-field
+        translator accepts. A float32 ``y0`` runs the whole kernel in single precision.
+    outputs : {'device', 'host'}
+        ``'device'`` (default) returns JAX arrays with no host round trip; ``'host'`` returns
+        NumPy arrays.
+    split : bool
+        ``False``: one launch of an augmented system of dimension ``D * (1 + P)``, which must
+        stay within the fused kernel's register-vector limit. ``True``: one launch of
+        dimension ``2 * D`` per parameter column (more launches, fewer registers per thread).
+    order : None, 'auto' or array
+        ``None`` (default): launch in the caller's order. A permutation of ``range(n)``
+        (from :func:`step_order`) or ``'auto'`` (compute it in this call): the trajectories are
+        gathered by it before the launch, so that the threads of a warp hold trajectories of
+        similar cost, and every output is scattered back to the caller's order, bitwise equal
+        to the unordered call. A permutation of the wrong length or one that is not a
+        permutation raises ``ValueError``.
+    saveat_dense : bool or None, default None
+        As for :func:`solve`: with ``tableau='tsit5'``, ``None`` and ``True`` save the state
+        and its sensitivities from the continuous extension of the augmented step, and
+        ``False`` re-steps to each save time (the 0.6.x saves). ``tableau='vern7'`` always
+        re-steps, and ``True`` raises there. Requires ``saveat``.
+
+    Returns
+    -------
+    ``(y_final[n, D], S[n, D, P], attempts[n], status[n])``, where ``attempts`` is accepted plus
+    rejected steps and ``status`` is 0 for a finished trajectory (other rows are NaN). With
+    ``saveat`` the first two entries are the dense forms ``ys[n, k, D]`` and
+    ``S[n, k, D, P]``.
+    """
+    if saveat_dense and saveat is None:
+        raise ValueError("saveat_dense=True requires saveat=...; it is a saveat option.")
+    if saveat_dense and tableau != "tsit5":
+        raise ValueError(
+            f"saveat_dense=True needs a published continuous extension; tableau {tableau!r} "
+            "has none here. Use tableau='tsit5', or pass saveat_dense=False for the re-step path.")
+    return _forward_sensitivity.sensitivity_launch(
+        problem, y0, params, rtol=rtol, atol=atol, device=device, tableau=tableau,
+        saveat=saveat, outputs=outputs, split=split, order=order,
+        dense=saveat_dense is not False)
+
+
+def step_order(problem, y0, params, *, rtol, atol, device=None, tableau="tsit5"):
+    """Permutation that sorts an ensemble by step count, for ``solve_sensitivity(order=...)``.
+
+    One float32 forward launch of ``problem`` through the fused Warp kernel; the trajectories are
+    sorted (stable, ascending) by accepted plus rejected steps. Compute it once per fit and reuse
+    it. Arguments as for :func:`solve_sensitivity`. Returns an int64 ``perm[n]``: a JAX array when
+    the launch returned device arrays, a NumPy array otherwise.
+    """
+    from gradsolve.warp import ordering as _ordering
+
+    return _ordering.step_order(problem, y0, params, rtol=rtol, atol=atol, device=device,
+                                tableau=tableau)
+
+
+# ---------------------------------------------------------------------------
 # Reverse-path helpers
 # ---------------------------------------------------------------------------
 
@@ -626,6 +794,15 @@ def _reverse_for(name):
             _warp_replay.make_replay_closure(
                 problem, y0, params, rtol=rtol, atol=atol, device=device, remat=remat,
                 tableau="vern7")
+
+    if name in ("fused_tangent", "fused_tangent_split"):
+        # Single-launch forward-sensitivity gradient: the closure runs the augmented fused
+        # solve and contracts the stashed S_final in its custom_vjp. Verner 7 tableau;
+        # split=True uses the per-column dim-2D solves. Float64 only (not in _F32_CAPABLE).
+        split = name == "fused_tangent_split"
+        return lambda problem, y0, params, *, rtol, atol, device, remat=False: \
+            _forward_sensitivity.make_tangent_grad_closure(
+                problem, y0, params, rtol=rtol, atol=atol, device=device, split=split)
 
     if name == "warp_rosenbrock":
         # make_rosenbrock_replay_closure already accepts rtol/atol and forwards them
@@ -698,10 +875,10 @@ def _reverse_kernel_for(name):
     """
     if name in ("warp_ode", "warp_replay"):
         return lambda problem, y0, params, *, rtol, atol, device, remat=False, saveat=None, \
-            precision="float64": \
+            dense=True, precision="float64": \
             _warp_replay.make_replay_kernel(
                 problem, y0, params, rtol=rtol, atol=atol, device=device, remat=remat,
-                saveat=saveat, precision=precision)
+                saveat=saveat, precision=precision, dense=dense)
 
     if name == "warp_vern7":
         return lambda problem, y0, params, *, rtol, atol, device, remat=False, saveat=None, \
@@ -720,25 +897,28 @@ def _reverse_kernel_for(name):
     if name == "tsit5_replay":
         # The general-RHS pure-JAX record-and-replay (no registered Warp field needed).
         from gradsolve.solvers.tsit5_replay import make_tsit5_frozen_mesh_kernel
-        return lambda problem, y0, params, *, rtol, atol, device, remat=False, saveat=None: \
+        return lambda problem, y0, params, *, rtol, atol, device, remat=False, saveat=None, \
+            dense=True, precision="float64": \
             make_tsit5_frozen_mesh_kernel(
-                problem, y0, params, rtol=rtol, atol=atol, saveat=saveat)
+                problem, y0, params, rtol=rtol, atol=atol, saveat=saveat, precision=precision,
+                dense=dense)
 
     if name == "vern7_replay":
         from gradsolve.solvers.vern7_replay import make_vern7_frozen_mesh_kernel
-        return lambda problem, y0, params, *, rtol, atol, device, remat=False, saveat=None: \
+        return lambda problem, y0, params, *, rtol, atol, device, remat=False, saveat=None, \
+            precision="float64": \
             make_vern7_frozen_mesh_kernel(
-                problem, y0, params, rtol=rtol, atol=atol, saveat=saveat)
+                problem, y0, params, rtol=rtol, atol=atol, saveat=saveat, precision=precision)
 
     if name == "rodas5p_replay":
         # remat threads into the final-state replay only; with saveat the dense path goes through
         # the shared dense.vmap_saveat, which takes no remat argument (documented no-op there).
         from gradsolve.solvers.rodas5p_replay import make_rodas5p_frozen_mesh_kernel
         return lambda problem, y0, params, *, rtol, atol, device, remat=False, saveat=None, \
-            dense=False: \
+            dense=False, precision="float64": \
             make_rodas5p_frozen_mesh_kernel(
                 problem, y0, params, rtol=rtol, atol=atol, saveat=saveat, remat=remat,
-                dense=dense)
+                dense=dense, precision=precision)
 
     if name == "fixed_step_tsit5":
         return lambda problem, y0, params, *, rtol, atol, device, remat=False, saveat=None: \
@@ -780,7 +960,7 @@ def _normalize_wrt(wrt) -> tuple:
 
 
 def _build_reverse(name, problem, y0, params, wrt_t, *, rtol, atol, device, remat,
-                   saveat=None, precision="float64", saveat_dense=False):
+                   saveat=None, precision="float64", saveat_dense=None):
     """Build the reverse closure for engine ``name`` under the requested ``wrt``."""
     _reject_incapable_precision(name, precision)
     if wrt_t == ("params",) and saveat is None and precision == "float64":
@@ -809,7 +989,7 @@ def _build_reverse(name, problem, y0, params, wrt_t, *, rtol, atol, device, rema
 
 
 def _build_kernel(name, problem, y0, params, *, rtol, atol, device, remat, saveat=None,
-                  precision="float64", saveat_dense=False):
+                  precision="float64", saveat_dense=None):
     """Instantiate engine ``name``'s two-argument kernel (records the mesh once)."""
     factory = _reverse_kernel_for(name)
     if factory is None:
@@ -819,7 +999,8 @@ def _build_kernel(name, problem, y0, params, *, rtol, atol, device, remat, savea
         kw["saveat"] = saveat
     if saveat_dense:
         _reject_incapable_saveat_dense(name)
-        kw["dense"] = True
+    if saveat is not None and name in _SAVEAT_DENSE_CAPABLE:
+        kw["dense"] = _lane_dense(name, saveat_dense)
     if precision != "float64":
         kw["precision"] = precision
     return factory(problem, y0, params, rtol=rtol, atol=atol, device=device, remat=remat,
@@ -846,7 +1027,7 @@ def grad_closure(
     *,
     wrt="params",
     saveat=None,
-    saveat_dense: bool = False,
+    saveat_dense: Optional[bool] = None,
     precision: str = "float64",
     engine: str = "auto",
     fused: "str | bool" = "auto",
@@ -907,11 +1088,19 @@ def grad_closure(
         dense-capable lane; naming ``diffrax``, ``cuda_tsit5`` or ``fused_rosenbrock_backward``
         explicitly with ``saveat`` set raises ``ValueError`` rather than silently ignoring it.
         Unsorted or out-of-domain times raise ``ValueError``.
-    saveat_dense : bool, default False
-        Opt in to the method's own continuous extension instead of the per-save re-step,
-        deleting one solver step per requested time. ``rodas5p_replay`` only (order 4);
-        any other engine raises, because a generic interpolant is not offered as a
-        substitute. Requires ``saveat``.
+    saveat_dense : bool or None, default None
+        How the states at the ``saveat`` times are computed. ``None`` (default) takes each
+        lane's own rule: the Tsit5 lanes (``warp_ode``, ``warp_replay``, ``tsit5_replay``)
+        evaluate the accepted step's Tsitouras (2011) order-4 continuous extension from its
+        stage vectors, with no extra field evaluation; ``rodas5p_replay``, the Vern7 lanes,
+        ``warp_rosenbrock`` and the fixed-step lanes re-step one solver step from the left node
+        to each save time. ``True`` asks for the continuous extension: the Tsit5 lanes and
+        ``rodas5p_replay`` (its own order-4 extension) have one, and any other engine raises,
+        because a generic interpolant is not offered as a substitute. ``False`` re-steps on
+        every lane, which reproduces the 0.6.x saves. A re-step is a fifth-order solve to the
+        save time and the extension is fourth order; both are accurate to the order of the
+        tolerance, and the extension costs six field evaluations fewer per save. Requires
+        ``saveat``. The closure differentiates whichever rule ran, on the same frozen mesh.
 
         The save times stay live in ``theta``, so the interpolation itself carries their
         tangent -- but not through this entry point: ``saveat`` is a construction-time
@@ -929,10 +1118,12 @@ def grad_closure(
         f32; the closure casts its inputs to the run precision, so the arithmetic is the one
         requested rather than whatever the caller's dtypes promoted to.
 
-        Scope: f32 is supported on the registered Warp field route only (``warp_replay``
-        nonstiff, ``warp_rosenbrock`` stiff). The general-RHS recorder is float64 throughout;
-        asking any other lane for f32 raises ``ValueError`` rather than returning a f64
-        result under an f32 label. On the registered cells, f32 gradients agree
+        Scope: f32 is supported on the registered Warp field route (``warp_replay``
+        nonstiff, ``warp_rosenbrock`` stiff) and on the general-RHS record-and-replay lanes
+        (``tsit5_replay``, ``vern7_replay``, ``rodas5p_replay``), where the mesh is recorded
+        in float32 by the device recorder. Asking any other lane (the fixed scans, diffrax)
+        for f32 raises ``ValueError`` rather than returning a f64 result under an f32 label.
+        On the registered cells, f32 gradients agree
         with the f64 replay of the same f32-recorded mesh to rel-L2 <= 1e-3 with direction
         cosine >= 1 - 1e-6.
     engine : str, default 'auto'

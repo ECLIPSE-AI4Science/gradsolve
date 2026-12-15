@@ -106,7 +106,8 @@ except ImportError:  # warp-less env: degrade to the stub instead of breaking th
     _WARP_AVAILABLE = False
 
 
-def _precision_spec(field_key, D, precision, vecp_P=None, tableau="tsit5"):
+def _precision_spec(field_key, D, precision, vecp_P=None, tableau="tsit5", n_err=None,
+                    dense=True):
     """(np_dtype, wp_scalar, wp_vec, kernel) for ``(field_key, D, precision)``.
 
     Thin adapter over ``_warp_kernel._make_kernel`` (lru_cache-keyed, so each unique
@@ -123,6 +124,14 @@ def _precision_spec(field_key, D, precision, vecp_P=None, tableau="tsit5"):
     # Pass ``tableau`` only when it is not the default so the Tsit5 (and built-in) calls keep
     # their 3-/4-argument lru_cache keys and byte-identical kernels.
     extra = {} if tableau == "tsit5" else {"tableau": tableau}
+    # ``n_err`` (None -> D) is threaded to the kernel factory only when set, so the built-in
+    # and Tsit5 lru_cache keys stay byte-identical (see ``_make_kernel``).
+    if n_err is not None:
+        extra["n_err"] = int(n_err)
+    # ``dense=False`` (re-step saves) is passed only when set and only to the Tsit5 body, so
+    # the default keys are unchanged; the Vern7 body always re-steps.
+    if not dense and tableau == "tsit5":
+        extra["dense"] = False
     if vecp_P is None:
         kernel, vecD, wp_scalar, np_dtype = _warp_kernel._make_kernel(
             field_key, int(D), precision, **extra)
@@ -223,10 +232,74 @@ def _record_handoff(dt_rec, n_acc, *, device, transport):
     return host_buf.numpy()
 
 
+def _is_device_array(x):
+    """A DLPack-exporting non-numpy array (a JAX array) that Warp can view without a host copy."""
+    return (not isinstance(x, np.ndarray) and hasattr(x, "__dlpack__")
+            and hasattr(x, "__dlpack_device__"))
+
+
+def _jax_platform(x):
+    """'cuda' or 'cpu': the platform of a JAX array's (first) device."""
+    d = next(iter(x.devices()))
+    return "cpu" if d.platform == "cpu" else "cuda"
+
+
+def default_launch_device(device, y0, params, default):
+    """The launch device: ``device`` when given ('gpu' read as 'cuda'; it must match the platform of JAX inputs,
+
+    else ValueError), else the platform of JAX inputs, else the entry point's ``default`` (its device before None
+    became the default), so no call moves device.
+    """
+    if device == "gpu":
+        device = "cuda"
+    for a in (y0, params):
+        if _is_device_array(a):
+            have = _jax_platform(a)
+            if device is not None and str(device).split(":")[0] != have:
+                raise ValueError(
+                    f"device={device!r} disagrees with the device of the JAX inputs ({have}). The launch runs on "
+                    "the inputs' device: pass device=None (or that device), or move the inputs first.")
+            return have if device is None else device
+    return default if device is None else device
+
+
+def _check_launch_device(device, have):
+    """Raise unless an explicit ``device`` names the Warp device ``have`` that the JAX inputs live on."""
+    if device is None:
+        return
+    want = "cuda" if device == "gpu" else str(device)
+    plat_have = "cuda" if getattr(have, "is_cuda", False) else "cpu"
+    if want.split(":")[0] != plat_have or (plat_have == "cuda" and wp.get_device(want) != have):
+        raise ValueError(
+            f"device={device!r} disagrees with the device of the JAX inputs ({have}). The launch runs "
+            "on the inputs' device: pass device=None (or that device), or move the inputs first.")
+
+
+_POOL_KEPT = set()
+
+
+def _keep_pool(device):
+    """Keep freed device memory in Warp's pool so per-call output buffers are cheap to allocate.
+
+    Measured on an H200: without this, ``wp.zeros`` of the 1.5 GB dense-output buffer for
+    10^6 trajectories x 64 saves cost ~3 ms per call (the pool released it back to the driver
+    every time). Up to half the device's memory may stay cached. Once per device; CUDA only.
+    """
+    key = str(device)
+    if key in _POOL_KEPT or key.startswith("cpu"):
+        return
+    try:
+        if wp.is_mempool_supported(device) and wp.is_mempool_enabled(device):
+            wp.set_mempool_release_threshold(device, 0.5)
+    except Exception:  # noqa: BLE001 - older warp: leave the pool alone
+        pass
+    _POOL_KEPT.add(key)
+
+
 def _launch(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
-            device="cpu", precision="float64", record_mode="host",
+            device=None, precision="float64", record_mode="host",
             record_transport="dlpack", field_key="lorenz", dim=3, tableau="tsit5",
-            saveat=None, saveat_mode="host"):
+            saveat=None, saveat_mode="host", outputs="host", n_err=None, dense=True):
     """Drive one fused-kernel launch over an ensemble (``wp.launch`` path).
 
     GENERAL-FIELD: ``field_key`` selects the registered field
@@ -251,6 +324,17 @@ def _launch(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
             mode.
         field_key: registered field token (default "lorenz").
         dim: state dimension D (default 3; must match the field's registered dim).
+
+    Device-resident I/O (no host round trip). ``y0_np``/``rho_np`` may be JAX device arrays:
+    they are handed to Warp zero-copy through DLPack (last axis folded into the vector type)
+    and the launch runs on their device (with ``device=None``, the default; an explicit ``device`` that
+    disagrees raises ``ValueError``, and NumPy inputs with ``device=None`` run on the CPU, as before); built-in
+    scalar fields skip ``_validate_batch``'s host
+    checks in that case. ``outputs="device"`` returns ``y_final``, ``n_acc``, ``n_rej``,
+    ``status`` (and ``ys``) as JAX arrays on the launch device, NaN-masked on device, with no
+    ``.numpy()`` copies; it implies device-resident ``ys``. Measured on an H200 at n = 10^6:
+    the numpy round trip costs ~13 ms per call against a ~3 ms kernel, so a likelihood that
+    already holds its parameters on the card should use this path.
 
     Returns:
         (y_final[n, dim], n_acc[n], n_rej[n], status[n], dts) — or, when ``saveat`` is
@@ -277,6 +361,17 @@ def _launch(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
     if saveat_mode not in ("host", "device"):
         raise ValueError(
             f"saveat_mode must be 'host' or 'device', got {saveat_mode!r}")
+    if outputs not in ("host", "device"):
+        raise ValueError(f"outputs must be 'host' or 'device', got {outputs!r}")
+    dev_in = _is_device_array(y0_np) or _is_device_array(rho_np)
+    if device == "gpu":
+        device = "cuda"
+    if not dev_in and device is None:
+        device = "cpu"          # NumPy inputs: this entry point's default device, as before None became the default
+    if dev_in:
+        import jax
+        import jax.numpy as jnp
+        wp.init()   # idempotent; wp.from_jax needs the runtime up before any wp.array exists
     if field_key in _warp_kernel._VECP_FIELDS:
         # Generated field(t, y, p: vecP): the per-trajectory param is a length-P vector,
         # not a scalar. Read the vecP length off the caller's (n, P) params (the registry
@@ -284,36 +379,65 @@ def _launch(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
         # stiff _launch builds its wp.array(params_np, dtype=vecD).
         # NOTE: vecP length is read from params.shape[1] at launch; built-in scalar
         # fields keep the scalar path below.
-        params_2d = np.ascontiguousarray(np.asarray(rho_np))
-        if params_2d.ndim != 2:
+        if getattr(rho_np, "ndim", None) != 2:
             raise ValueError(
                 f"generated vecP field {field_key!r} needs a (n, P) param array; "
-                f"got shape {params_2d.shape}")
-        P = int(params_2d.shape[1])
+                f"got shape {getattr(rho_np, 'shape', None)}")
+        P = int(rho_np.shape[1])
         np_dtype, wp_scalar, wp_vec, kernel = _precision_spec(
-            field_key, dim, precision, vecp_P=P, tableau=tableau)
-        y0_np = np.ascontiguousarray(np.asarray(y0_np, dtype=np_dtype))
-        if y0_np.ndim != 2 or y0_np.shape[1] != int(dim):
-            raise ValueError(f"y0 must have shape (n, {dim}); got {y0_np.shape}")
-        n = y0_np.shape[0]
-        if params_2d.shape[0] != n:
-            raise ValueError(
-                f"y0 has {n} trajectories but params has {params_2d.shape[0]}")
+            field_key, dim, precision, vecp_P=P, tableau=tableau, n_err=n_err, dense=dense)
         vecP = wp.types.vector(length=max(P, 1), dtype=wp_scalar)
-        y0_wp = wp.array(y0_np, dtype=wp_vec, device=device)
-        rho_wp = wp.array(params_2d.astype(np_dtype), dtype=vecP, device=device)
+        if dev_in:
+            y0_j = jax.block_until_ready(jnp.asarray(y0_np, dtype=np_dtype))
+            p_j = jax.block_until_ready(jnp.asarray(rho_np, dtype=np_dtype))
+            if y0_j.ndim != 2 or y0_j.shape[1] != int(dim):
+                raise ValueError(f"y0 must have shape (n, {dim}); got {y0_j.shape}")
+            n = int(y0_j.shape[0])
+            if p_j.shape[0] != n:
+                raise ValueError(f"y0 has {n} trajectories but params has {p_j.shape[0]}")
+            y0_wp = wp.from_jax(y0_j, dtype=wp_vec)   # zero-copy; last axis folded into vecD
+            rho_wp = wp.from_jax(p_j, dtype=vecP)
+            _check_launch_device(device, y0_wp.device)
+            device = y0_wp.device
+        else:
+            params_2d = np.ascontiguousarray(np.asarray(rho_np))
+            y0_np = np.ascontiguousarray(np.asarray(y0_np, dtype=np_dtype))
+            if y0_np.ndim != 2 or y0_np.shape[1] != int(dim):
+                raise ValueError(f"y0 must have shape (n, {dim}); got {y0_np.shape}")
+            n = y0_np.shape[0]
+            if params_2d.shape[0] != n:
+                raise ValueError(
+                    f"y0 has {n} trajectories but params has {params_2d.shape[0]}")
+            y0_wp = wp.array(y0_np, dtype=wp_vec, device=device)
+            rho_wp = wp.array(params_2d.astype(np_dtype), dtype=vecP, device=device)
     else:
         np_dtype, wp_scalar, wp_vec, kernel = _precision_spec(
-            field_key, dim, precision, tableau=tableau)
-        y0_np, rho_np, n = _validate_batch(y0_np, rho_np, np_dtype, dim=int(dim))
-        y0_wp = wp.array(y0_np, dtype=wp_vec, device=device)
-        rho_wp = wp.array(rho_np, dtype=wp_scalar, device=device)
+            field_key, dim, precision, tableau=tableau, n_err=n_err, dense=dense)
+        if dev_in:
+            y0_j = jax.block_until_ready(jnp.asarray(y0_np, dtype=np_dtype))
+            p_j = jax.block_until_ready(jnp.asarray(rho_np, dtype=np_dtype))
+            if y0_j.ndim != 2 or y0_j.shape[1] != int(dim):
+                raise ValueError(f"y0 must have shape (n, {dim}); got {y0_j.shape}")
+            n = int(y0_j.shape[0])
+            if p_j.shape != (n,):
+                raise ValueError(f"params must have shape ({n},); got {p_j.shape}")
+            y0_wp = wp.from_jax(y0_j, dtype=wp_vec)
+            rho_wp = wp.from_jax(p_j, dtype=wp_scalar)
+            _check_launch_device(device, y0_wp.device)
+            device = y0_wp.device
+        else:
+            y0_np, rho_np, n = _validate_batch(y0_np, rho_np, np_dtype, dim=int(dim))
+            y0_wp = wp.array(y0_np, dtype=wp_vec, device=device)
+            rho_wp = wp.array(rho_np, dtype=wp_scalar, device=device)
+    _keep_pool(device)
     conf = wp.array(np.array([t0, t1, rtol, atol, dt0], dtype=np_dtype),
                     dtype=wp_scalar, device=device)
-    y_out = wp.zeros(n, dtype=wp_vec, device=device)
-    n_acc = wp.zeros(n, dtype=wp.int32, device=device)
-    n_rej = wp.zeros(n, dtype=wp.int32, device=device)
-    status = wp.zeros(n, dtype=wp.int32, device=device)
+    # y_out/n_acc/n_rej/status and ys are written in full by every thread (the dense drain
+    # covers every save index on every exit path), so wp.empty: no memset per call.
+    y_out = wp.empty(n, dtype=wp_vec, device=device)
+    n_acc = wp.empty(n, dtype=wp.int32, device=device)
+    n_rej = wp.empty(n, dtype=wp.int32, device=device)
+    status = wp.empty(n, dtype=wp.int32, device=device)
     rec_shape = (int(max_steps), n) if record else (1, 1)
     # MUST be wp.zeros (not wp.empty) on every call: the kernel only writes rows
     # < n_acc[j] of column j, and the replay's zero-padding contract (zero dt ==
@@ -326,7 +450,7 @@ def _launch(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
         ts_np = np.ascontiguousarray(np.asarray(saveat, dtype=np_dtype))
         n_save = int(ts_np.shape[0])
         ts_wp = wp.array(ts_np, dtype=wp_scalar, device=device)
-        ys = wp.zeros((n_save, n), dtype=wp_vec, device=device)
+        ys = wp.empty((n_save, n), dtype=wp_vec, device=device)
     else:
         n_save = 0
         ts_wp = wp.zeros(1, dtype=wp_scalar, device=device)
@@ -341,6 +465,28 @@ def _launch(y0_np, rho_np, *, t0, t1, rtol, atol, dt0, max_steps, record,
         device=device,
     )
     wp.synchronize_device(device)
+
+    if outputs == "device":
+        # Everything stays on the card: DLPack views of the Warp buffers (the capsule keeps the
+        # buffer alive), NaN mask applied with jnp.where. n_acc is fetched to the host only when
+        # a device-mode record handoff needs its max.
+        import jax.numpy as jnp
+        st = jnp.from_dlpack(status)
+        acc = jnp.from_dlpack(n_acc)
+        rej = jnp.from_dlpack(n_rej)
+        bad = st != 0
+        y_final = jnp.where(bad[:, None], jnp.nan, jnp.from_dlpack(y_out))   # (n, dim)
+        if not record:
+            dts = None
+        elif record_mode == "host":
+            dts = dt_rec.numpy().copy()
+        else:
+            dts = _record_handoff(dt_rec, np.asarray(acc, dtype=np.int64), device=device,
+                                  transport=record_transport)
+        if saveat is None:
+            return y_final, acc, rej, st, dts
+        ys_dev = jnp.transpose(jnp.from_dlpack(ys), (1, 0, 2))            # (n, k, dim)
+        return y_final, acc, rej, st, dts, jnp.where(bad[:, None, None], jnp.nan, ys_dev)
 
     # n_acc/n_rej/status are tiny int32 arrays: host fetch in BOTH record modes.
     y_final = y_out.numpy().reshape(n, int(dim)).copy()
@@ -654,8 +800,19 @@ def solve(
     device: str,
     tableau: str = "tsit5",
     saveat=None,
+    n_err=None,
+    order=None,
+    dense: bool = True,
 ) -> SolveResult:
     """Solve an ensemble with the fused adaptive Warp Tsit5 kernel.
+
+    ``order``: ``None`` (default) launches in the given order. A permutation of ``range(n)``
+    or ``'auto'`` (see :func:`gradsolve.step_order`) gathers the trajectories by it before the
+    launch and returns every per-trajectory output in the caller's order.
+
+    ``dense``: with ``saveat``, ``True`` (default) evaluates the Tsit5 continuous extension at
+    the save times; ``False`` re-steps to each save time (the 0.6.x saves). Vern7 always
+    re-steps.
 
     Field routing: ``_field_for(problem)`` selects the registered field +
     dim; ``_param_of`` maps the batch's ``params`` to the per-trajectory scalar (rho for
@@ -687,6 +844,23 @@ def solve(
         )
     field_key, dim = routed
 
+    if order is not None:
+        import dataclasses
+
+        from gradsolve.warp import ordering
+        y0_arr, p_arr = np.asarray(y0), np.asarray(params)
+        perm = ordering.resolve_order(order, problem, y0_arr, p_arr, rtol=rtol, atol=atol,
+                                      device=device, tableau=tableau)
+        res = solve(problem, ordering.take(y0_arr, perm), ordering.take(p_arr, perm),
+                    rtol=rtol, atol=atol, device=device, tableau=tableau, saveat=saveat,
+                    n_err=n_err, dense=dense)
+        inv = ordering.inverse(perm)
+        return dataclasses.replace(
+            res, y_final=ordering.take(res.y_final, inv),
+            accepted_steps=ordering.take(res.accepted_steps, inv),
+            rejected_steps=ordering.take(res.rejected_steps, inv),
+            y_saved=None if res.y_saved is None else ordering.take(res.y_saved, inv))
+
     y0_np = np.asarray(y0)
     precision = "float32" if y0_np.dtype == np.float32 else "float64"
     rho_np = _param_of(problem, params)  # validates in f64; _launch casts to run dtype
@@ -709,7 +883,7 @@ def solve(
         # Route through _launch, forwarding the dense grid. Returns (y_final, n_acc, n_rej,
         # ys), where ys is the (n, k, dim) host dense output when saveat was given, else None.
         out = _launch(y0_np, rho_np, device=launch_device, field_key=field_key, dim=dim,
-                      tableau=tableau, saveat=ts, **common)
+                      tableau=tableau, saveat=ts, n_err=n_err, dense=dense, **common)
         if ts is None:
             yf, na, nr, _st, _dt = out
             return yf, na, nr, None
@@ -721,6 +895,17 @@ def solve(
         if dim == 3 and tableau == "tsit5" and ts is None:
             # vec3/Lorenz: the jax_kernel FFI path (JAX-composable). Only the Tsit5 FFI
             # kernel is registered; a dim-3 Vern7 run falls through to the wp.launch path.
+            if n_err is not None:
+                # The FFI kernel's @wp.kernel signature is fixed and has no n_err code-gen
+                # argument, so it would silently ignore a restricted error norm. Refuse
+                # rather than drop it (the forward-sensitivity solve never routes here — its
+                # augmented dim is D*(1+P) > 3 — but a hand-built dim-3 call would).
+                raise RuntimeError(
+                    "warp_ode.solve: n_err is not supported on the dim-3 Tsit5 CUDA FFI "
+                    "branch (the FFI kernel signature has no n_err argument). Use device="
+                    "'cpu', tableau='vern7', or saveat to route through wp.launch, or drop "
+                    "n_err."
+                )
             y_final, n_acc, n_rej, _status, _dts = _launch_ffi(
                 y0_np, rho_np, dim=dim, **common)
         elif dim > ceiling:

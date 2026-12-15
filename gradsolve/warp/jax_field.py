@@ -134,18 +134,22 @@ class _Emitter:
     # -- broadcasting for elementwise ops ----------------------------------------
     def _broadcast_pair(self, a, b):
         (sa, ca), (sb, cb) = a, b
-        na, nb = len(ca), len(cb)
-        if na == nb:
-            shape = sa if len(sa) >= len(sb) else sb
-            return shape, ca, cb
-        if na == 1:
-            return sb, ca * nb, cb
-        if nb == 1:
-            return sa, ca, cb * na
-        raise UnsupportedRHS(
-            "broadcast",
-            f"cannot broadcast shapes {sa} and {sb} in the fused-field subset",
-        )
+        sa, sb = tuple(sa), tuple(sb)
+        if sa == sb:
+            return sa, ca, cb
+        # Different shapes: broadcast by the NumPy rules (size-1 axes stretch, missing
+        # leading axes are added). Equal element counts alone do not make two shapes
+        # equal: (n, 1) and (1, n) broadcast to (n, n).
+        try:
+            shape = tuple(np.broadcast_shapes(sa, sb))
+        except ValueError:
+            raise UnsupportedRHS(
+                "broadcast",
+                f"cannot broadcast shapes {sa} and {sb} in the fused-field subset",
+            ) from None
+        left = np.broadcast_to(np.array(ca, dtype=object).reshape(sa), shape)
+        right = np.broadcast_to(np.array(cb, dtype=object).reshape(sb), shape)
+        return shape, list(left.reshape(-1)), list(right.reshape(-1))
 
     # -- primitive handlers -------------------------------------------------------
     def _binop(self, a, b, op):
@@ -254,6 +258,8 @@ def _h_expand_dims(e, iv, p):
 
 
 def _h_reshape(e, iv, p):
+    if p.get("dimensions") is not None:
+        raise UnsupportedRHS("reshape", "reshape with a dimension permutation not supported")
     arr = e._as_obj_array(iv[0])
     return e._from_obj_array(arr.reshape(tuple(p["new_sizes"])))
 

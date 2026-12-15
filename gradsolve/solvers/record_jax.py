@@ -18,20 +18,39 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from gradsolve.solvers.initial_step import initial_step_estimate
 from gradsolve.solvers.method import ERR_FLOOR, FAC_MAX, FAC_MIN, SAFETY, Method
 
 _EPS = float(np.finfo(np.float64).eps)
 
 
-def choose_recorder(n: int, recorder: str = "auto") -> str:
+def run_dtype(precision: str):
+    """NumPy float type of a ``precision`` name: ``"float64"`` or ``"float32"``; anything else raises ``ValueError``."""
+    if precision == "float64":
+        return np.float64
+    if precision == "float32":
+        return np.float32
+    raise ValueError(f"unknown precision {precision!r}; known: ['float64', 'float32']")
+
+
+def choose_recorder(n: int, recorder: str = "auto", precision: str = "float64") -> str:
     """'host' | 'jax' from the request, the ``GRADSOLVE_RECORDER`` override, and the device.
 
     ``"host"``/``"jax"`` are honoured verbatim. ``"auto"`` consults ``GRADSOLVE_RECORDER``
     (``host``/``jax`` take precedence) and otherwise picks the device recorder off a GPU or for large
     ensembles (``n >= 32``), falling back to the host loop on a small CPU ensemble.
+
+    ``precision="float32"``: the host loops are float64, so only the device recorder can serve it. It is chosen
+    whatever ``n`` and the override say, and an explicit ``recorder="host"`` raises ``ValueError``.
     """
     if recorder not in ("auto", "host", "jax"):
         raise ValueError(f"recorder must be 'auto', 'host' or 'jax', got {recorder!r}")
+    run_dtype(precision)
+    if precision == "float32":
+        if recorder == "host":
+            raise ValueError("precision='float32' needs the device recorder (recorder='jax' or 'auto'); the host "
+                             "recorder is float64")
+        return "jax"
     if recorder != "auto":
         return recorder
     env = os.environ.get("GRADSOLVE_RECORDER", "").strip().lower()
@@ -68,13 +87,26 @@ class _Carry(NamedTuple):
     n_rej: object      # int32
     attempts: object   # int32
     dts: object        # (cap,) f64 accepted step sizes
-    status: object     # int32: 0 running/reached, 1 exhausted, 2 underflow/non-finite, 3 buffer full
+    status: object     # int32: 0 running/reached, 1 exhausted, 2 underflow/non-finite, 3 buffer full,
+    #                    4 stopped for the initial-step estimate (Rodas5P only, handled outside the inner loop)
+    restarted: object = None   # bool: the initial-step estimate has been used; None for methods without it
 
 
-def _record_one_traj(method: Method, f, t0, t1, rtol, atol, dt0, max_steps, cap, floor):
-    """Build the per-trajectory while_loop for one method; returns a function of (y0, p)."""
+def _record_one_traj(method: Method, f, t0, t1, rtol, atol, dt0, max_steps, cap, floor, dtype=jnp.float64,
+                     start_restart=True):
+    """Build the per-trajectory while_loop for one method; returns a function of (y0, p).
+    ``dtype`` is the float type of the carry (time, state, step size, tape): float64 (default) or float32."""
     fsal = bool(method.fsal)
     needs_jacobian = bool(method.needs_jacobian)
+    # Initial-step estimate after a non-finite start: Rodas5P only, and only when requested.
+    start_restart = bool(start_restart) and method.name == "rodas5p"
+    if np.dtype(dtype) != np.dtype(np.float64):
+        # Keep the carry at the run precision whatever constants f closes over (a float64 constant would
+        # promote the stage values and break the while_loop carry types). The float64 path is untouched.
+        f_user = f
+
+        def f(t, y, p, _f=f_user):  # noqa: F811
+            return jnp.asarray(_f(t, y, p), dtype=dtype)
 
     def cond(c: _Carry):
         return (c.t < t1) & (c.status == 0)
@@ -95,9 +127,12 @@ def _record_one_traj(method: Method, f, t0, t1, rtol, atol, dt0, max_steps, cap,
         dt_acc, prev_acc, any_acc = controller_update_jnp(method, c.err_prev, c.accepted_any, err, h)
         # rejected branch (finite error): controller_reject; non-finite: bounded shrink, no update
         dt_rej, prev_rej, any_rej = controller_reject_jnp(method, c.err_prev, c.accepted_any, err, h)
-        # non-finite trial: Rodas5P host loop shrinks by FAC_MIN without touching the controller
-        # history; the explicit host loops would spin on a NaN step size until max_steps, which the
-        # user sees as "exhausted max_steps" — report that outcome directly (status 1 below).
+        # non-finite trial (either method family): count it as a rejection and shrink the step by
+        # FAC_MIN without touching the controller history. On an explicit method this lets a
+        # transient overflow on a wild trial state (e.g. a 10**logy that blows up before the step
+        # shrinks) recover and reach t1, instead of stopping the whole trajectory: the same
+        # bounded-shrink rule the stiff kernel uses. A field that stays non-finite everywhere still
+        # terminates: attempts climb to max_steps and status 1 is set below.
         dt_rej = jnp.where(err_ok, dt_rej, h * FAC_MIN)
         buffer_full = accept & (c.n_acc >= cap)
         idx = jnp.minimum(c.n_acc, cap - 1)
@@ -118,21 +153,36 @@ def _record_one_traj(method: Method, f, t0, t1, rtol, atol, dt0, max_steps, cap,
             attempts=c.attempts + jnp.where(degenerate, 0, 1),
             dts=dts_new,
             status=c.status,
+            restarted=c.restarted,
         )
         status = jnp.where(degenerate, 2, new.status)
         status = jnp.where(buffer_full, 3, status)
         status = jnp.where((new.attempts >= max_steps) & (new.t < t1) & (status == 0), 1, status)
-        status = jnp.where((~err_ok) & (not needs_jacobian) & (status == 0), 1, status)
+        if start_restart:
+            # A non-finite attempt before the first accepted step, with no restart yet: leave the inner loop so that
+            # the outer loop continues from the initial-step estimate. Later non-finite attempts shrink as before.
+            need = ~err_ok & ~c.accepted_any & ~c.restarted & ~degenerate
+            status = jnp.where(need & (status == 0), 4, status)
         return new._replace(status=status)
 
     def run(y0, p):
         D = y0.shape[0]
-        k1 = f(jnp.float64(t0), y0, p) if fsal else jnp.zeros((D,), jnp.float64)
-        c0 = _Carry(t=jnp.float64(t0), y=y0, dt=jnp.float64(dt0), k1=k1,
-                    err_prev=jnp.float64(1.0), accepted_any=jnp.bool_(False),
+        k1 = f(dtype(t0), y0, p) if fsal else jnp.zeros((D,), dtype)
+        c0 = _Carry(t=dtype(t0), y=y0, dt=dtype(dt0), k1=k1,
+                    err_prev=dtype(1.0), accepted_any=jnp.bool_(False),
                     n_acc=jnp.int32(0), n_rej=jnp.int32(0), attempts=jnp.int32(0),
-                    dts=jnp.zeros((cap,), jnp.float64), status=jnp.int32(0))
+                    dts=jnp.zeros((cap,), dtype), status=jnp.int32(0),
+                    restarted=jnp.bool_(False) if start_restart else None)
         c = jax.lax.while_loop(cond, lambda c: body(c, p), c0)
+        if start_restart:
+            # Trajectories that left the loop for the estimate continue from it, in a second pass of the same loop
+            # (the first pass is unchanged, so every other trajectory reproduces the previous output bit for bit).
+            fix = c.status == 4
+            h_est = initial_step_estimate(f, c.t, c.y, p, rtol, atol, t1)
+            use = fix & jnp.isfinite(h_est) & (h_est > 0)
+            c = c._replace(dt=jnp.where(use, h_est, c.dt), restarted=c.restarted | fix,
+                           status=jnp.where(fix, 0, c.status))
+            c = jax.lax.while_loop(cond, lambda c: body(c, p), c)
         return c.y, c.dts, c.n_acc, c.n_rej, c.status
 
     return run
@@ -149,7 +199,8 @@ def _record_one_traj(method: Method, f, t0, t1, rtol, atol, dt0, max_steps, cap,
 _JIT_CACHE: dict = {}
 
 
-def _cached_run(method: Method, f, t0, t1, rtol, atol, dt0, max_steps, cap, floor):
+def _cached_run(method: Method, f, t0, t1, rtol, atol, dt0, max_steps, cap, floor, dtype=np.float64,
+                start_restart=True):
     """Return the vmapped, jitted per-trajectory loop for these constants, building it once.
 
     ``f`` is keyed on its underlying function and bound instance, not its object id: a bound method
@@ -159,40 +210,55 @@ def _cached_run(method: Method, f, t0, t1, rtol, atol, dt0, max_steps, cap, floo
     """
     fn = getattr(f, "__func__", f)
     inst = getattr(f, "__self__", None)
-    key = (id(method), id(fn), id(inst), t0, t1, rtol, atol, dt0, max_steps, cap, floor)
+    dtype = np.dtype(dtype)
+    key = (id(method), id(fn), id(inst), t0, t1, rtol, atol, dt0, max_steps, cap, floor, dtype.name, bool(start_restart))
     hit = _JIT_CACHE.get(key)
     if hit is not None:
         return hit[-1]
-    run = jax.jit(jax.vmap(_record_one_traj(method, f, t0, t1, rtol, atol, dt0, max_steps, cap, floor)))
+    jdtype = jnp.float64 if dtype == np.float64 else jnp.float32
+    run = jax.jit(jax.vmap(_record_one_traj(method, f, t0, t1, rtol, atol, dt0, max_steps, cap, floor,
+                                            jdtype, start_restart)))
     _JIT_CACHE[key] = (method, fn, inst, run)
     return run
 
 
 def record_adaptive_jax(method: Method, f, y0, params, t0, t1, *, rtol, atol, dt0=None,
-                        max_steps=50000, cap0=1024):
+                        max_steps=50000, cap0=1024, dtype=np.float64, start_restart=True):
     """Record the accepted adaptive mesh of ``method`` for every trajectory on the device.
 
     Same returns as the host recorders: ``(y_finals[n,D], dts_padded[n,S], n_acc[n], n_rej[n])``
     with ``S = max(n_acc)``; zero rows replay as identity steps. Raises ``RuntimeError`` with
     "exhausted max_steps" or "underflow floor" exactly as the host recorders do.
+
+    ``dtype``: ``np.float64`` (default, unchanged) or ``np.float32``. The whole loop (time, state, step
+    sizes, error norm) then runs in that type and ``y_finals`` and ``dts_padded`` come back in it. In
+    float32 the step-size underflow floor is 4 eps of float32 times the horizon scale.
+
+    ``start_restart`` (Rodas5P only): when True (default), an attempt before a trajectory's first accepted step that
+    is non-finite is followed, once, by the initial-step estimate (:mod:`gradsolve.solvers.initial_step`) instead of
+    the fixed shrink. False keeps the fixed shrink throughout (the previous behaviour, bit for bit).
     """
-    y0 = np.asarray(y0, dtype=np.float64)
-    params = np.asarray(params, dtype=np.float64)
+    dtype = np.dtype(dtype)
+    if dtype not in (np.dtype(np.float64), np.dtype(np.float32)):
+        raise ValueError(f"dtype must be float64 or float32, got {dtype}")
+    y0 = np.asarray(y0, dtype=dtype)
+    params = np.asarray(params, dtype=dtype)
     if y0.ndim == 1:
         y0 = y0[None, :]
     if params.ndim == 1:
         params = params[None, :]
     n, D = y0.shape
     if n == 0:
-        return (np.empty((0, D)), np.zeros((0, 0)), np.empty(0, np.int64), np.empty(0, np.int64))
+        return (np.empty((0, D), dtype), np.zeros((0, 0), dtype), np.empty(0, np.int64), np.empty(0, np.int64))
     t0, t1 = float(t0), float(t1)
     if dt0 is None:
         dt0 = (t1 - t0) / 100.0
-    floor = 4.0 * _EPS * max(abs(t0), abs(t1 - t0)) if method.needs_jacobian else -1.0
+    eps = _EPS if dtype == np.float64 else float(np.finfo(np.float32).eps)
+    floor = 4.0 * eps * max(abs(t0), abs(t1 - t0)) if method.needs_jacobian else -1.0
     cap = int(min(cap0, max_steps))
     while True:
         run = _cached_run(method, f, t0, t1, float(rtol), float(atol),
-                          float(dt0), int(max_steps), cap, floor)
+                          float(dt0), int(max_steps), cap, floor, dtype, start_restart)
         yf, dts, n_acc, n_rej, status = (np.asarray(a) for a in run(jnp.asarray(y0), jnp.asarray(params)))
         if not np.any(status == 3) or cap >= max_steps:
             break

@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import ctypes
 import functools
+import shutil
 import warnings
 from dataclasses import dataclass
 from typing import NamedTuple
@@ -39,6 +40,28 @@ from gradsolve.cuda import _build, _ffi_bridge, _lanes
 from gradsolve.cuda import _rodas5p_codegen as _cg
 
 name = "cuda_rodas5p"
+
+#: Best-effort CUDA availability for routing and ``supports()``: nvcc on PATH (as cuda_rosenbrock23).
+_CUDA_AVAILABLE = shutil.which("nvcc") is not None
+
+
+def supports(problem) -> bool:
+    """Routing check: nvcc is available and the problem is stiff. Whether ``f_jax`` translates is checked
+    with the parameters, by :func:``translatable`` (the router falls back when it does not)."""
+    return _CUDA_AVAILABLE and bool(getattr(problem, "is_stiff", False))
+
+
+def translatable(problem, params) -> bool:
+    """True when the scalar-program translator accepts ``problem.f_jax`` for these parameters' shape."""
+    p = np.asarray(params)
+    P = int(p.shape[1]) if p.ndim == 2 else 1
+    from gradsolve.cuda import _scalar_ir
+
+    try:
+        _scalar_ir.trace_rhs(problem.f_jax, int(problem.dim), P, 0)
+    except Exception:  # noqa: BLE001 - any refusal of the translator means: not this lane
+        return False
+    return True
 
 _STATUS_TEXT = {1: "exhausted max_steps", 2: "step-size underflow", 3: "non-finite final state",
                 4: "save time outside the span"}
@@ -178,8 +201,18 @@ def build(f_jax, D, P, L=0, *, controller="gradsolve", norm_idx=None, psi_guard=
           cpu_threads=False, tan_diag=False, fp_mode=None, tan_errnorm=False,
           shared_primal=False, trace=False, layout="thread", warp_field="matvec",
           fuse_start=False, tan_check="componentwise", tan_field="code", tan_late=False,
-          tan_precision="float64", stage_accum=None, norm_window=None) -> Rodas5PHandle:
+          tan_precision="float64", stage_accum=None, norm_window=None, source_only=False,
+          start_restart=False) -> Rodas5PHandle:
     """Generate and compile the kernel for ``f_jax`` (cached on source text + build flags).
+
+    ``source_only=True`` returns the generated program (its ``.source`` text and ``.key``) without compiling it;
+    every other argument has the same meaning, so the text is exactly what the build would compile.
+
+    ``start_restart=True`` (default False: the generated source is unchanged) makes the gradsolve controller restart the
+    step size once per trajectory when an attempt before the first accepted step is not finite: the next step is the
+    initial-step estimate of Hairer, Norsett and Wanner (Solving ODEs I, II.4) at the current (t, y); later non-finite
+    attempts keep the bounded shrink. Supported for controller="gradsolve", layout="thread", tangents=0 and no
+    record / replay / trace (ValueError otherwise). :func:`solve` given a Problem sets it where supported.
 
     ``psi_guard`` is None (off) or ``(coef, ig2, ir2)``, e.g. ``(0.001, 6, 30)`` for GRAVITAX at
     lmax 12; ``norm_idx`` is the static index list of the gravitax norm (None = all D).
@@ -363,7 +396,9 @@ def build(f_jax, D, P, L=0, *, controller="gradsolve", norm_idx=None, psi_guard=
                        shared_primal=bool(shared_primal), layout=layout, warp_field=warp_field,
                        warp_linear=warp_linear, fuse_start=bool(fuse_start),
                        tan_check=tan_check, tan_field=tan_field, tan_late=bool(tan_late),
-                       tan_precision=tan_precision, stage_accum=stage_accum)
+                       tan_precision=tan_precision, stage_accum=stage_accum, start_restart=bool(start_restart))
+    if source_only:      # the generated program only: no compiler call, no handle, nothing cached
+        return gen
     dev = "cpu" if device == "cpu" else "cuda"
     if cpu_threads and dev != "cpu":
         raise ValueError("cpu_threads is an option of the CPU build (device='cpu')")
@@ -865,7 +900,8 @@ def solve(handle_or_problem, y0, params, *, rtol, atol, t0=None, t1=None, dt0=No
     """Forward ensemble solve. ``y0[n, D]``, ``params[n, P]``; ``t0, t1, dt0, rtol, atol`` are
     scalars or per-trajectory arrays (broadcast). ``handle_or_problem`` is a handle from
     :func:`build` or a Problem (then the kernel is built from ``problem.f_jax`` with
-    ``controller`` and ``build_kw``, and t0/t1 default to the problem's). ``dt0`` defaults to
+    ``controller`` and ``build_kw``, and t0/t1 default to the problem's; this route sets ``start_restart=True``
+    where :func:`build` supports it, unless ``build_kw`` says otherwise). ``dt0`` defaults to
     ``(t1 - t0)/100`` for the gradsolve controller and 0.1 for gravitax. With ``check=True`` a
     nonzero status raises ``RuntimeError`` naming the trajectories; the status array is always
     returned in ``SolveResult.status``. Host arrays in and out; for timing the kernel alone use
@@ -890,6 +926,9 @@ def solve(handle_or_problem, y0, params, *, rtol, atol, t0=None, t1=None, dt0=No
     else:
         prob = handle_or_problem
         P = int(np.asarray(params).reshape(n, -1).shape[1]) if np.size(params) else 0
+        if (controller == "gradsolve" and build_kw.get("layout", "thread") == "thread" and not build_kw.get("tangents")
+                and not (build_kw.get("record") or build_kw.get("replay") or build_kw.get("trace"))):
+            build_kw.setdefault("start_restart", True)   # the convenience route: the restart where it is supported
         h = build(prob.f_jax, prob.dim, P, 0, controller=controller, device=device, **build_kw)
         t0 = prob.t0 if t0 is None else t0
         t1 = prob.t1 if t1 is None else t1

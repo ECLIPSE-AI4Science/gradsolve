@@ -81,8 +81,9 @@ Two input-handling facts worth knowing up front:
   `y0`/`params` and promotes them to float64 without raising or warning. `grad_closure()` on
   the general path does not cast its arguments: without `saveat` a float32 `params` gives a
   float32 gradient, and with `saveat` set float32 `y0`/`params` raise a `lax.scan` carry-type
-  `TypeError`, so pass float64. The only genuine float32 path is the registered-field replay
-  (`precision="float32"` on `warp_replay`/`warp_rosenbrock`).
+  `TypeError`, so pass float64. The genuine float32 paths are the replay lanes with
+  `precision="float32"`: `warp_replay` and `warp_rosenbrock` on a registered field, and `tsit5_replay`,
+  `vern7_replay` and `rodas5p_replay` on any right-hand side (they record the mesh in float32 and cast their inputs).
 - **`saveat` (dense output) exists on the JAX scan/replay lanes only.** The fused Warp
   kernels, `cuda_tsit5`, `cuda_rosenbrock23`, and `diffrax` return a final state only and
   raise `ValueError` if you name them explicitly with `saveat` set in `solve()`; in
@@ -131,10 +132,10 @@ for dim, stiff, grad in [(3, False, False), (3, False, True),
 The auditable version of this table is `gradsolve.dispatch.DECISION_MAP` — a list of dict rows,
 one per `(dim-side, stiff, need_grad)` case, each carrying an `evidence` string giving the
 rationale for that row's routing. A test in the suite asserts `choose_engine` agrees with
-`DECISION_MAP` on every row, so the table can't drift from the code. Three module-level
+`DECISION_MAP` on every row, so the table can't drift from the code. Four module-level
 constants gate whether a fused engine is actually reachable, each overridable per-call
-(`stiff_fused_enabled=`, `cuda_tsit5_enabled=`, `cuda_rosenbrock23_enabled=`) for testing
-without mutating module state:
+(`stiff_fused_enabled=`, `cuda_tsit5_enabled=`, `cuda_rosenbrock23_enabled=`,
+`cuda_rodas5p_enabled=`) for testing without mutating module state:
 
 - `STIFF_FUSED_ENABLED` — gates `warp_rosenbrock` (`True` because the fused engine is both
   faster and more accurate than the fixed-step IMEX scan engine (`fixed_step_imex`) on
@@ -144,6 +145,12 @@ without mutating module state:
 - `CUDA_ROSENBROCK23_ENABLED` — gates `cuda_rosenbrock23`, a hand-written CUDA forward-only
   stiff Rosenbrock23 kernel for `dim ≤ CUDA_ROSEN_NVAR_CEILING` (16). Currently `False`, so
   it is reachable only by explicit `engine="cuda_rosenbrock23"`.
+- `CUDA_RODAS5P_ENABLED` — gates `cuda_rodas5p`, the hand-written CUDA forward-only Rodas5P
+  kernel built from any `f_jax` the scalar translator accepts. `True`: `solve()` routes a stiff
+  problem with `dim ≤ 8` to it on a CUDA device when the requested `rtol ≤ 1e-5`, where it was
+  measured fastest at matched accuracy (HIRES and Robertson on an H200). Looser tolerances, larger
+  `dim`, gradients and the CPU keep the routes above; a right-hand side the translator refuses
+  falls back to them too. The table above shows the rows with `rtol` not given.
 
 Two constants set the dimension crossovers. `NVAR_CEILING = 64` is the register limit: above
 it the fused kernels' per-thread register vector exceeds the GPU register budget, so
@@ -223,7 +230,7 @@ request the fifth-order `rodas5p_replay` (Steinebach 2023) explicitly with
 `engine="rodas5p_replay"`; `choose_engine` does not branch on accuracy and selects
 `rodas5p_replay` automatically only for stiff gradients above `dim=64`, while `api._fallback`
 selects it for gradients when the problem has no registered stiff field, and for forward
-solves only when diffrax is not installed.
+solves only when diffrax is not installed. For the Rodas5P lanes, `start_restart=True` (the default of `record_rodas5p`, and what `solve` and `grad_closure` pass) continues from the standard initial-step estimate when an attempt before the first accepted step is non-finite; `rodas5p_solve_saveat` takes the same keyword, default False, and `True` suits stiff problems with a fast initial transient.
 
 ---
 

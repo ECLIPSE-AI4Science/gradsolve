@@ -100,3 +100,71 @@ def tsit5_step(f, t, y, dt, p):
     return y + dt * (
         _B1 * k1 + _B2 * k2 + _B3 * k3 + _B4 * k4 + _B5 * k5 + _B6 * k6 + _B7 * k7
     )
+
+
+# --- Tsitouras (2011) continuous extension (order 4), ``y(t + th*dt) = y + dt*sum b_i(th) k_i`` ---
+# Weight polynomials in the factored form published with the pair and shipped by diffrax's
+# ``Tsit5`` and OrdinaryDiffEq.jl. ``b_i(1) == _B_i`` (``b_7(1) == 0``) and ``b_i(0) == 0`` are
+# welded to the tableau above in tests/test_tsit5_dense.py. Named scalars (not a tuple) so the
+# Warp kernel can capture them as module constants, exactly like ``_A21`` etc.
+_D1C, _D1R, _D1P1, _D1P0 = -1.0530884977290216, 1.3299890189751412, 1.4364028541716351, 0.7139816917074209
+_D2C, _D2P1, _D2P0 = 0.1017, 2.1966568338249754, 1.2949852507374631
+_D3C, _D3P1, _D3P0 = 2.490627285651252793, 2.38535645472061657, 1.57803468208092486
+_D4C, _D4R1, _D4R2 = -16.54810288924490272, 1.21712927295533244, 0.61620406037800089
+_D5C, _D5R1, _D5R2 = 47.37952196281928122, 1.203071208372362603, 0.658047292653547382
+_D6C, _D6R1, _D6R2 = -34.87065786149660974, 1.2, 0.666666666666666667
+_D7C, _D7R1, _D7R2 = 2.5, 1.0, 0.6
+
+
+def tsit5_dense_weights(th):
+    """The seven interpolation weights ``b_i(th)``; ``th`` is any array-like in [0, 1]."""
+    th2 = th * th
+    b1 = _D1C * th * (th - _D1R) * (th2 - _D1P1 * th + _D1P0)
+    b2 = _D2C * th2 * (th2 - _D2P1 * th + _D2P0)
+    b3 = _D3C * th2 * (th2 - _D3P1 * th + _D3P0)
+    b4 = _D4C * (th - _D4R1) * (th - _D4R2) * th2
+    b5 = _D5C * (th - _D5R1) * (th - _D5R2) * th2
+    b6 = _D6C * (th - _D6R1) * (th - _D6R2) * th2
+    b7 = _D7C * (th - _D7R1) * (th - _D7R2) * th2
+    return b1, b2, b3, b4, b5, b6, b7
+
+
+def tsit5_stages_and_dense(f, t, y, dt, p):
+    """One Tsit5 step plus the bundle its continuous extension needs.
+
+    Returns ``(y_next, coeffs)`` with ``coeffs = (y, y_next, dt, k1, ..., k7)``. ``y_next`` is
+    byte-identical to :func:`tsit5_step` (same stages, same accumulation), so opting into the
+    dense lane cannot perturb the mesh. Feed the bundle to :func:`tsit5_dense_eval`.
+    """
+    k1 = f(t, y, p)
+    k2 = f(t + _C[0] * dt, y + dt * (_A21 * k1), p)
+    k3 = f(t + _C[1] * dt, y + dt * (_A31 * k1 + _A32 * k2), p)
+    k4 = f(t + _C[2] * dt, y + dt * (_A41 * k1 + _A42 * k2 + _A43 * k3), p)
+    k5 = f(t + _C[3] * dt,
+           y + dt * (_A51 * k1 + _A52 * k2 + _A53 * k3 + _A54 * k4), p)
+    k6 = f(t + _C[4] * dt,
+           y + dt * (_A61 * k1 + _A62 * k2 + _A63 * k3 + _A64 * k4 + _A65 * k5), p)
+    k7 = f(t + _C[5] * dt,
+           y + dt * (_B1 * k1 + _B2 * k2 + _B3 * k3 + _B4 * k4 + _B5 * k5 + _B6 * k6),
+           p)
+    y_next = y + dt * (
+        _B1 * k1 + _B2 * k2 + _B3 * k3 + _B4 * k4 + _B5 * k5 + _B6 * k6 + _B7 * k7
+    )
+    return y_next, (y, y_next, dt, k1, k2, k3, k4, k5, k6, k7)
+
+
+def tsit5_dense_eval(coeffs, theta):
+    """Evaluate the continuous extension from :func:`tsit5_stages_and_dense`'s bundle.
+
+    ``theta`` broadcasts against the ``(dim,)`` vectors, so a ``(k, 1)`` column evaluates all
+    ``k`` requested times of a step at once. ``theta >= 1`` returns ``y_next`` itself and
+    ``theta <= 0`` returns ``y``, so a save on a mesh node is the node state, not a polynomial
+    that lands a few ulp off it. Same association as the fused kernel's ``_tsit5_interp``.
+    """
+    import jax.numpy as jnp
+
+    y, y_next, dt, k1, k2, k3, k4, k5, k6, k7 = coeffs
+    th = jnp.asarray(theta)
+    b1, b2, b3, b4, b5, b6, b7 = tsit5_dense_weights(th)
+    poly = y + dt * (b1 * k1 + b2 * k2 + b3 * k3 + b4 * k4 + b5 * k5 + b6 * k6 + b7 * k7)
+    return jnp.where(th >= 1.0, y_next, jnp.where(th <= 0.0, y, poly))

@@ -80,20 +80,30 @@ HD inline void tsit5_fwd_one(const real* REST y0, real rho, real t1, real rtol, 
       real e0 = ei / sc; err2 += e0 * e0;
     }
     real err = sqrt(err2 / (real)DIM);              // WRMS over DIM
-    if (err <= (real)1) {
+    // A non-finite trial (err or y5: an overflow on a too-large step) is a rejection that shrinks the
+    // step by FAC_MIN, the device recorder's rule. Without it fmax(NaN, ERR_FLOOR) == ERR_FLOOR and the
+    // step grows. Finite trials take the unchanged accept test and controller.
+    bool fin = isfinite(err);
+    #pragma unroll
+    for (int i = 0; i < DIM; ++i) fin = fin && isfinite(y5[i]);
+    if (err <= (real)1 && fin) {
       t += h;
       #pragma unroll
       for (int i = 0; i < DIM; ++i) { y[i] = y5[i]; k1[i] = k7[i]; }  // FSAL reuse on accept
       ++steps;
     }
-    real ef = fmax(err, ERR_FLOOR);
+    if (fin) {
+      real ef = fmax(err, ERR_FLOOR);
 #ifdef CHEAP_CTRL
-    real fac = SAFETY * (real)powf((float)ef, (float)ORDER_EXP);   // opt-in f32 controller
+      real fac = SAFETY * (real)powf((float)ef, (float)ORDER_EXP);   // opt-in f32 controller
 #else
-    real fac = SAFETY * pow(ef, ORDER_EXP);                        // exact f64 controller (default)
+      real fac = SAFETY * pow(ef, ORDER_EXP);                        // exact f64 controller (default)
 #endif
-    fac = fmin(fmax(fac, FAC_MIN), FAC_MAX);
-    dt = h * fac;
+      fac = fmin(fmax(fac, FAC_MIN), FAC_MAX);
+      dt = h * fac;
+    } else {
+      dt = h * FAC_MIN;
+    }
   }
   #pragma unroll
   for (int i = 0; i < DIM; ++i) yf[i] = y[i];

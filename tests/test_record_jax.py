@@ -10,6 +10,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from gradsolve.solvers.initial_step import initial_step_estimate
 from gradsolve.solvers.method import (
     TSIT5_METHOD,
     ControllerState,
@@ -233,7 +234,9 @@ def _eager_rodas5p_host_mesh(prob, y0, params, rtol, atol):
             p_i = jnp.asarray(params[i])
             def step(t, y, dt, p_i=p_i):
                 return rodas5p_trial_step(prob.f_jax, t, y, dt, p_i)
-            _yf, dts_i, _nrej, status = _record_one(step, y0[i], prob.t0, prob.t1, rtol, atol, dt0, 50000)
+            est = lambda t, y, p_i=p_i: initial_step_estimate(prob.f_jax, t, y, p_i, rtol, atol, prob.t1)   # noqa: E731
+            _yf, dts_i, _nrej, status = _record_one(step, y0[i], prob.t0, prob.t1, rtol, atol, dt0, 50000,
+                                                    start_estimate=est)
             assert status == 0
             meshes.append(np.asarray(dts_i))
     return meshes
@@ -243,13 +246,15 @@ def test_jax_recorder_rodas5p_logic_matches_host_eager():
     # Logic pin (see the Tsit5 eager test): the per-trajectory while_loop and the host _record_one
     # both run eagerly under the same jax RHS ⇒ no fused multiply-add on either ⇒ the meshes agree
     # to ~machine precision, pinning the loop logic (accept threshold, controller, floor/non-finite
-    # gating) independent of arithmetic. On a GPU, 2 of 38 step
-    # sizes differed by 2.4e-8 relative at identical step counts (GPU arithmetic on one stage value),
-    # so the pin sits at rtol 1e-7.
+    # gating) independent of arithmetic. It runs on the host: with a GPU as JAX's default device the
+    # device loop's controller arithmetic runs on the GPU and the host loop's in Python floats, and the
+    # final step, clipped to t1, carries the whole elapsed-time gap (2.7e-7 relative on the last of 39
+    # steps on an H200). On the host both loops agree to well inside rtol 1e-7.
     prob = Robertson()
     y0, params = _batch(prob, n=4)
-    dts_h = _eager_rodas5p_host_mesh(prob, y0, params, 1e-6, 1e-9)
-    dts_j = _eager_device_mesh(RODAS5P_METHOD, prob, y0, params, 1e-6, 1e-9)
+    with jax.default_device(jax.devices("cpu")[0]):
+        dts_h = _eager_rodas5p_host_mesh(prob, y0, params, 1e-6, 1e-9)
+        dts_j = _eager_device_mesh(RODAS5P_METHOD, prob, y0, params, 1e-6, 1e-9)
     for i in range(len(y0)):
         assert len(dts_j[i]) == len(dts_h[i])
         np.testing.assert_allclose(dts_j[i], dts_h[i], rtol=1e-7, atol=0)

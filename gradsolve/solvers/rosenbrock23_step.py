@@ -44,13 +44,19 @@ _D_COEF = 1.0 / (2.0 + jnp.sqrt(jnp.asarray(2.0, dtype=jnp.float64)))
 _E32_COEF = 6.0 + jnp.sqrt(jnp.asarray(2.0, dtype=jnp.float64))
 
 
-def rosenbrock23_step(f, t, y, dt, p):
+def rosenbrock23_step(f, t, y, dt, p, *, solve_w=None):
     """One Rosenbrock23 step: ``y(t) -> y(t + dt)`` for ``dy/dt = f(t, y, p)``.
 
     ``f`` is the problem RHS (``problem.f_jax``); the Jacobian is taken by
     ``jax.jacfwd(f, argnums=1)`` at ``(t, y, p)`` (exact forward-mode AD). The two
     W-solves use ``jnp.linalg.solve`` (LU). ``dt == 0`` is an exact identity step (see
     the module docstring). Traceable under jit/grad/vmap.
+
+    ``solve_w``: optional ``solve_w(W) -> solve`` (for example
+    ``gradsolve.solvers.rodas5p_step.lu_solve_w``): W is then factored once and ``solve(b)`` serves both
+    stages. Values and derivatives are bit-identical to the default on the CPU, and the speed is the same
+    there (XLA merges the two factorisations of the default path; measured, see ``lu_solve_w``), so the
+    default stays two ``jnp.linalg.solve`` calls.
     """
     D = y.shape[-1]
     eye = jnp.eye(D, dtype=y.dtype)
@@ -59,8 +65,9 @@ def rosenbrock23_step(f, t, y, dt, p):
     J = jax.jacfwd(f, argnums=1)(t, y, p)  # (D, D) df/dy at (t, y, p)
     W = eye - dt * dcoef * J
 
+    solve = (lambda b: jnp.linalg.solve(W, b)) if solve_w is None else solve_w(W)
     F0 = f(t, y, p)
-    k1 = jnp.linalg.solve(W, F0)
+    k1 = solve(F0)
     F1 = f(t, y + 0.5 * dt * k1, p)
-    k2 = jnp.linalg.solve(W, F1 - k1) + k1
+    k2 = solve(F1 - k1) + k1
     return y + dt * k2

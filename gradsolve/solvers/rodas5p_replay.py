@@ -26,13 +26,14 @@ import jax.numpy as jnp
 import numpy as np
 
 from gradsolve.base import SolveResult
+from gradsolve.solvers.initial_step import initial_step_estimate
 from gradsolve.solvers.method import (
     FAC_MIN,
     ControllerState,
     controller_reject,
     controller_update,
 )
-from gradsolve.solvers.record_jax import choose_recorder, record_adaptive_jax
+from gradsolve.solvers.record_jax import choose_recorder, record_adaptive_jax, run_dtype
 from gradsolve.solvers.rodas5p_step import (
     RODAS5P_METHOD,
     rodas5p_advance,
@@ -52,14 +53,40 @@ def supports(problem) -> bool:
     return True
 
 
-def _record_one(step, y0_i, t0, t1, rtol, atol, dt0, max_steps):
+# One jitted trial step per right-hand side. ``record_rodas5p`` used to build a new ``jax.jit`` on every call, so a fit
+# that records again at each iteration paid the trace and compile of the Rodas5P step each time. ``f`` is keyed on its
+# function and bound instance, not its id (``prob.f_jax`` is a new bound-method object on every attribute access); the
+# entry keeps both alive so those ids cannot be reused while it lives. ``f`` is assumed pure, as for the device
+# recorder's cache in ``record_jax``. Bounded, oldest entry dropped first.
+_STEP_CACHE: dict = {}
+_STEP_CACHE_MAX = 64
+
+
+def _cached_trial_step(f):
+    """``jax.jit`` of ``(t, y, dt, p) -> rodas5p_trial_step(f, t, y, dt, p)``, built once per right-hand side."""
+    fn = getattr(f, "__func__", f)
+    inst = getattr(f, "__self__", None)
+    key = (id(fn), id(inst))
+    hit = _STEP_CACHE.get(key)
+    if hit is not None:
+        return hit[2]
+    step = jax.jit(lambda t, y, dt, p: rodas5p_trial_step(f, t, y, dt, p))
+    if len(_STEP_CACHE) >= _STEP_CACHE_MAX:
+        _STEP_CACHE.pop(next(iter(_STEP_CACHE)))
+    _STEP_CACHE[key] = (fn, inst, step)
+    return step
+
+
+def _record_one(step, y0_i, t0, t1, rtol, atol, dt0, max_steps, start_estimate=None):
     """Host controller loop for one trajectory. ``step(t, y, dt)`` is the pre-jitted trial step
-    (params already bound for this trajectory). Returns (y_final, dts[accepted], n_rej, status).
+    (params already bound for this trajectory). ``start_estimate(t, y) -> h`` is the initial-step estimate used
+    once, when an attempt before the first accepted step is non-finite (None: the fixed shrink only). Returns (y_final, dts[accepted], n_rej, status).
     status: 0 reached t1; 1 max_steps exhausted; 2 step underflow / non-finite."""
     y = jnp.asarray(y0_i, dtype=jnp.float64)
     t, dt = float(t0), float(dt0)
     cstate = ControllerState(err_prev=1.0, accepted_any=False)
     dts, n_rej = [], 0
+    restarted = False
     floor = 4.0 * _EPS * max(abs(t0), abs(t1 - t0))   # scale-aware underflow floor
     for _ in range(max_steps):
         if t >= t1:
@@ -73,12 +100,22 @@ def _record_one(step, y0_i, t0, t1, rtol, atol, dt0, max_steps):
         if not finite:
             n_rej += 1
             dt = h * FAC_MIN            # bounded shrink on a non-finite step (do NOT feed NaN err)
+            if not dts and not restarted and start_estimate is not None:
+                restarted = True
+                h_est = float(start_estimate(t, y))
+                if np.isfinite(h_est) and h_est > 0.0:
+                    dt = h_est
             continue
         sc = atol + rtol * jnp.maximum(jnp.abs(y), jnp.abs(y_next))
         err = float(jnp.sqrt(jnp.mean((sr.y_err / sc) ** 2)))
         if not np.isfinite(err):
             n_rej += 1
             dt = h * FAC_MIN
+            if not dts and not restarted and start_estimate is not None:
+                restarted = True
+                h_est = float(start_estimate(t, y))
+                if np.isfinite(h_est) and h_est > 0.0:
+                    dt = h_est
             continue
         if err <= 1.0:
             t, y = t + h, y_next
@@ -91,7 +128,8 @@ def _record_one(step, y0_i, t0, t1, rtol, atol, dt0, max_steps):
     return np.asarray(y, dtype=np.float64), np.array(dts, dtype=np.float64), n_rej, status
 
 
-def record_rodas5p(f, y0, params, t0, t1, *, rtol, atol, dt0=None, max_steps=50000, recorder="auto"):
+def record_rodas5p(f, y0, params, t0, t1, *, rtol, atol, dt0=None, max_steps=50000, recorder="auto",
+                   precision="float64", start_restart=True):
     """Record the accepted adaptive Rodas5P mesh for any jax.jacfwd-compatible stiff RHS ``f(t, y, p)``.
     Returns ``(y_finals[n,D], dts_padded[n,S], n_acc[n], n_rej[n])``. Raises ``RuntimeError`` on
     max_steps exhaustion, step-size underflow, or a non-finite field (a frozen replay of an
@@ -100,7 +138,16 @@ def record_rodas5p(f, y0, params, t0, t1, *, rtol, atol, dt0=None, max_steps=500
     ``recorder`` selects the mesh recorder (``choose_recorder``): ``"host"`` is this jitted host
     loop, ``"jax"`` is the vmapped device loop ``record_adaptive_jax``, and the default ``"auto"``
     picks the device recorder on a GPU or for ``n >= 32``. The switch sits after the jacfwd probe,
-    so an AD-incompatible RHS still raises the clear rodas5p_replay contract error on either path."""
+    so an AD-incompatible RHS still raises the clear rodas5p_replay contract error on either path.
+
+    ``start_restart`` (default True): when an attempt before a trajectory's first accepted step is non-finite, the next
+    step size is the initial-step estimate (:mod:`gradsolve.solvers.initial_step`), used once per trajectory, instead of
+    the fixed shrink; later non-finite attempts shrink as before. ``start_restart=False`` keeps the fixed shrink
+    throughout (the previous behaviour, bit for bit). Either recorder.
+
+    ``precision``: ``"float64"`` (default, unchanged) or ``"float32"``: the mesh is recorded in float32 on the
+    device recorder (the host loop is float64) and the arrays come back in float32."""
+    dtype = run_dtype(precision)
     y0 = np.asarray(y0, dtype=np.float64)
     params = np.asarray(params, dtype=np.float64)
     if y0.ndim == 1:
@@ -114,17 +161,18 @@ def record_rodas5p(f, y0, params, t0, t1, *, rtol, atol, dt0=None, max_steps=500
     if dt0 is None:
         dt0 = (t1 - t0) / 100.0
 
-    step = jax.jit(lambda t, y, dt, p: rodas5p_trial_step(f, t, y, dt, p))  # ONE jit for all traj
+    step = _cached_trial_step(f)  # ONE jit for all trajectories, and for every later call with this f
     try:  # probe-trace once so an AD-incompatible RHS surfaces as a clear engine error
-        _ = step(float(t0), jnp.asarray(y0[0]), 0.0, jnp.asarray(params[0]))
+        _ = step(float(t0), jnp.asarray(y0[0], dtype=dtype), 0.0, jnp.asarray(params[0], dtype=dtype))
     except Exception as e:  # noqa: BLE001 -- re-raised as an engine-specific contract error
         raise ValueError(
             "rodas5p_replay requires a jax.jacfwd-compatible RHS (and second-order-AD support for "
             f"the frozen-replay gradient); tracing the Rodas5P step of this f_jax failed: {e!r}") from e
 
-    if choose_recorder(n, recorder) == "jax":
+    if choose_recorder(n, recorder, precision) == "jax":
         return record_adaptive_jax(
-            RODAS5P_METHOD, f, y0, params, t0, t1, rtol=rtol, atol=atol, dt0=dt0, max_steps=max_steps)
+            RODAS5P_METHOD, f, y0, params, t0, t1, rtol=rtol, atol=atol, dt0=dt0, max_steps=max_steps,
+            dtype=dtype, start_restart=start_restart)
 
     y_finals = np.empty((n, D), dtype=np.float64)
     dts_list = []
@@ -134,7 +182,9 @@ def record_rodas5p(f, y0, params, t0, t1, *, rtol, atol, dt0=None, max_steps=500
         p_i = jnp.asarray(params[i])
         yf, dts, rej, status = _record_one(
             lambda t, y, dt, p_i=p_i: step(t, y, dt, p_i),
-            y0[i], t0, t1, rtol, atol, dt0, max_steps)
+            y0[i], t0, t1, rtol, atol, dt0, max_steps,
+            start_estimate=(lambda t, y, p_i=p_i: initial_step_estimate(f, t, y, p_i, rtol, atol, t1))
+            if start_restart else None)
         if status != 0:
             # Distinct keywords per status so a test cannot accidentally match the wrong path
             # status 1 -> "exhausted max_steps"; status 2 -> "underflow floor".
@@ -177,7 +227,8 @@ def replay_rodas5p_jax(problem, y0, params, dts_padded, remat=False):
 
 
 def make_rodas5p_frozen_mesh_kernel(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
-                                    max_steps=50000, saveat=None, remat=False, dense=False):
+                                    max_steps=50000, saveat=None, remat=False, dense=False,
+                                    precision="float64"):
     """Record once at ``(y0, params0)``; return ``(y0, params) -> y_final`` (both free). ``saveat``
     returns ``(y_final, ys[n,k,dim])`` off the frozen mesh. ``remat`` threads jax.checkpoint into
     the final-state replay scan; it is ignored when ``saveat`` is supplied (the dense path goes
@@ -193,7 +244,12 @@ def make_rodas5p_frozen_mesh_kernel(problem, y0, params0, *, rtol=1e-6, atol=1e-
     With ``dense=True`` the concrete recorded mesh is checked once here, at build time, by
     ``validate_dense_thetas`` — outside [0, 1] the extension extrapolates, and a traced guard
     could not raise from inside the scan.
+
+    ``precision="float32"``: the mesh is recorded in float32 on the device recorder and the replay runs in
+    float32 (inputs are cast to it); the default float64 path is unchanged.
     """
+    dtype = run_dtype(precision)
+    cast = jnp.asarray if dtype is np.float64 else (lambda a: jnp.asarray(a, dtype=jnp.float32))
     y0 = np.asarray(y0, dtype=np.float64)
     params0 = np.asarray(params0, dtype=np.float64)
     if y0.ndim == 1:
@@ -205,10 +261,11 @@ def make_rodas5p_frozen_mesh_kernel(problem, y0, params0, *, rtol=1e-6, atol=1e-
             "dense=True is a saveat option (it replaces the per-save re-step with the step's own "
             "continuous extension); pass saveat=..., or drop dense.")
     _yf, dts_padded, _na, _nr = record_rodas5p(
-        problem.f_jax, y0, params0, problem.t0, problem.t1, rtol=rtol, atol=atol, max_steps=max_steps)
-    dts_j = jnp.asarray(dts_padded)
+        problem.f_jax, y0, params0, problem.t0, problem.t1, rtol=rtol, atol=atol, max_steps=max_steps,
+        precision=precision, start_restart=True)
+    dts_j = cast(dts_padded)
     if saveat is not None:
-        ts_j = jnp.asarray(saveat)
+        ts_j = cast(saveat)
         if dense:
             from gradsolve.solvers.dense import validate_dense_thetas, vmap_saveat_dense
             from gradsolve.solvers.rodas5p_step import (
@@ -220,12 +277,12 @@ def make_rodas5p_frozen_mesh_kernel(problem, y0, params0, *, rtol=1e-6, atol=1e-
             # only saveat factory in the library that rejects a traced save-time vector.
             validate_dense_thetas(dts_padded, saveat, problem.t0)
             return lambda z, p: vmap_saveat_dense(
-                problem.f_jax, problem.t0, jnp.asarray(z), jnp.asarray(p), dts_j, ts_j,
+                problem.f_jax, problem.t0, cast(z), cast(p), dts_j, ts_j,
                 rodas5p_stages_and_dense, rodas5p_dense_eval)
         from gradsolve.solvers.dense import vmap_saveat
         return lambda z, p: vmap_saveat(
-            problem.f_jax, problem.t0, jnp.asarray(z), jnp.asarray(p), dts_j, ts_j, rodas5p_advance)
-    return lambda z, p: replay_rodas5p_jax(problem, jnp.asarray(z), jnp.asarray(p), dts_j, remat=remat)
+            problem.f_jax, problem.t0, cast(z), cast(p), dts_j, ts_j, rodas5p_advance)
+    return lambda z, p: replay_rodas5p_jax(problem, cast(z), cast(p), dts_j, remat=remat)
 
 
 def make_rodas5p_frozen_mesh_closure(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
@@ -244,7 +301,7 @@ def solve(problem, y0, params, *, rtol, atol, device="cpu") -> SolveResult:
     y0 = np.asarray(y0, dtype=np.float64)
     params = np.asarray(params, dtype=np.float64)
     _yf, dts, n_acc, n_rej = record_rodas5p(
-        problem.f_jax, y0, params, problem.t0, problem.t1, rtol=rtol, atol=atol)
+        problem.f_jax, y0, params, problem.t0, problem.t1, rtol=rtol, atol=atol, start_restart=True)
     y_final = np.asarray(replay_rodas5p_jax(problem, y0, params, jnp.asarray(dts)))
     return SolveResult(
         y_final=y_final, accepted_steps=np.asarray(n_acc, dtype=np.int64),

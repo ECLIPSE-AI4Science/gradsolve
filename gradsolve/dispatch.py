@@ -121,6 +121,14 @@ CUDA_NVAR_CEILING = 16
 #: the low-NVAR stiff band.
 CUDA_ROSEN_NVAR_CEILING = 16
 
+#: Largest parameter count P for which choose_engine would route a nonstiff, low-NVAR
+#: gradient request to the forward-sensitivity engine ("fused_tangent") instead of the
+#: record-and-replay route. ``None`` (the current value) means the forward-sensitivity engines
+#: are never chosen automatically: the crossover has not been measured. They stay reachable
+#: by naming them, ``grad_closure(..., engine="fused_tangent")`` or
+#: ``engine="fused_tangent_split"``. choose_engine does not read this constant yet.
+FUSED_TANGENT_MAX_PARAMS = None
+
 #: remat policy threshold: dim at/above which the stiff replay's per-step tape
 #: (jacfwd D*D + linsolve D^3 residuals) is large enough that jax.checkpoint pays off.
 #: At dim 8 the tape fits comfortably and remat only costs speed; at dim 32 remat cuts
@@ -163,12 +171,23 @@ CUDA_TSIT5_ENABLED = True
 #: rodas5p_replay).
 CUDA_ROSENBROCK23_ENABLED = False
 
+#: Routing flag: ``cuda_rodas5p`` (the hand-CUDA forward-only Rodas5P lane, any translatable ``f_jax``) owns
+#: the stiff, forward, ``dim <= CUDA_RODAS5P_NVAR_CEILING`` cell on a GPU at requested ``rtol <= CUDA_RODAS5P_RTOL_MAX``.
+#: Measured (H200, HIRES n 256 and 4096, Robertson n 256 and 4096): at matched achieved error it is the fastest
+#: fused arm, or the only one that reaches the error, everywhere a requested rtol of 1e-5 or tighter leads;
+#: at looser error the Rosenbrock23 lanes win, so the loose region and dim above the ceiling keep their routes.
+#: ``choose_engine`` takes an override ``cuda_rodas5p_enabled`` (default = this flag).
+CUDA_RODAS5P_ENABLED = True
+CUDA_RODAS5P_NVAR_CEILING = 8
+CUDA_RODAS5P_RTOL_MAX = 1e-5
+
 
 # --- Engine names (the dispatcher's codomain) ----------------------------------------
 _WARP_ODE = "warp_ode"
 _CUDA_TSIT5 = "cuda_tsit5"  # GPU-gated forward-only lane; reachable only when CUDA_TSIT5_ENABLED
 _WARP_REPLAY = "warp_replay"
 _WARP_ROSENBROCK = "warp_rosenbrock"  # GPU-gated; only reachable when STIFF_FUSED_ENABLED
+_CUDA_RODAS5P = "cuda_rodas5p"  # GPU-gated stiff forward lane; stiff, dim <= 8, rtol <= 1e-5 on a GPU
 _CUDA_ROSENBROCK23 = "cuda_rosenbrock23"  # GPU-gated stiff forward lane; only when CUDA_ROSENBROCK23_ENABLED
 _DIFFRAX = "diffrax"                # forward-only general engine (optional extra; api._fallback skips it when absent)
 _TSIT5_REPLAY = "tsit5_replay"      # general-RHS nonstiff record-and-replay (gradients; forward without diffrax)
@@ -185,6 +204,9 @@ def choose_engine(
     stiff_fused_enabled: bool | None = None,
     cuda_tsit5_enabled: bool | None = None,
     cuda_rosenbrock23_enabled: bool | None = None,
+    rtol: float | None = None,
+    gpu: bool = False,
+    cuda_rodas5p_enabled: bool | None = None,
 ) -> str:
     """Map a workload (dim, stiff, need_grad) to the engine name for that corner (pure).
 
@@ -209,9 +231,14 @@ def choose_engine(
             forward + ``dim <= CUDA_ROSEN_NVAR_CEILING`` sub-cell routes to
             ``cuda_rosenbrock23``; when False (the default) that cell stays on
             ``warp_rosenbrock``. The reverse stiff cell is unaffected either way.
+        rtol: the requested relative tolerance (None: not known, the rtol-gated row is skipped).
+        gpu: True when the solve runs on a CUDA device (the rtol-gated row is GPU-only).
+        cuda_rodas5p_enabled: override for the module ``CUDA_RODAS5P_ENABLED`` flag (default None -> the
+            module flag). When True, a stiff, forward-only request with ``dim <= CUDA_RODAS5P_NVAR_CEILING``,
+            ``gpu`` and ``rtol <= CUDA_RODAS5P_RTOL_MAX`` routes to ``cuda_rodas5p``; everything else is unchanged.
 
     Returns:
-        One of: ``"cuda_tsit5"``, ``"cuda_rosenbrock23"``, ``"warp_ode"``, ``"warp_replay"``,
+        One of: ``"cuda_tsit5"``, ``"cuda_rosenbrock23"``, ``"cuda_rodas5p"``, ``"warp_ode"``, ``"warp_replay"``,
         ``"warp_rosenbrock"``, ``"diffrax"``, ``"tsit5_replay"``, ``"rodas5p_replay"``. Total
         over the whole
         (dim, stiff, need_grad) space — never raises, no side effects. ``"diffrax"`` is a
@@ -224,9 +251,16 @@ def choose_engine(
         cuda_tsit5_enabled = CUDA_TSIT5_ENABLED
     if cuda_rosenbrock23_enabled is None:
         cuda_rosenbrock23_enabled = CUDA_ROSENBROCK23_ENABLED
+    if cuda_rodas5p_enabled is None:
+        cuda_rodas5p_enabled = CUDA_RODAS5P_ENABLED
     low_nvar = dim <= NVAR_CEILING
 
     if stiff:
+        # Stiff, forward, low dim, tight requested tolerance, on a GPU: the hand-CUDA Rodas5P lane
+        # (measured fastest at matched error there; api.solve falls back when the RHS does not translate).
+        if (not need_grad and gpu and cuda_rodas5p_enabled and dim <= CUDA_RODAS5P_NVAR_CEILING
+                and rtol is not None and rtol <= CUDA_RODAS5P_RTOL_MAX):
+            return _CUDA_RODAS5P
         # STIFF: at low NVAR the fused Rosenbrock23 kernel owns forward AND gradient (its grad is
         # the record->replay rosenbrock adjoint, cheaper per gradient than an adaptive implicit
         # reverse solve through diffrax-Kvaerno5 at matched accuracy).

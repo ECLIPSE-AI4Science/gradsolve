@@ -139,6 +139,12 @@ def record_adaptive(method: Method, f, y0, t0, t1, rtol, atol, dt0, max_steps):
         y_next, e = sr.y_next, sr.y_err
         sc = atol + rtol * np.maximum(np.abs(y), np.abs(y_next))
         err = float(np.sqrt(np.mean((e / sc) ** 2)))
+        if not (np.isfinite(err) and np.all(np.isfinite(y_next))):
+            # Non-finite trial: a rejection that shrinks by FAC_MIN without touching the controller
+            # history (the device recorder's rule); finite trials are unchanged.
+            n_rej += 1
+            dt = h * FAC_MIN
+            continue
         if err <= 1.0:
             t, y = t + h, y_next
             if method.fsal:

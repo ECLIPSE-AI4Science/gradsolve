@@ -684,7 +684,7 @@ def test_solve_saveat_dense_rejects_engines_without_a_continuous_extension():
     ts = np.linspace(0.0, 0.05, 6)[1:]
     # vern7_replay is dense-CAPABLE (it has a saveat lane) but has no published continuous
     # extension, which is exactly the case the rejection exists for.
-    with pytest.raises(ValueError, match="only on the 'rodas5p_replay' lane"):
+    with pytest.raises(ValueError, match="engine 'vern7_replay' has none"):
         gradsolve.solve(_NonStiffDecay(), _NS_Y0, _NS_P0, engine="vern7_replay",
                       saveat=ts, saveat_dense=True)
 
@@ -752,6 +752,6 @@ def test_grad_closure_saveat_dense_is_differentiable_and_matches_restep():
 
 def test_grad_closure_saveat_dense_rejects_engines_without_a_continuous_extension():
     ts = np.linspace(0.0, 0.05, 6)[1:]
-    with pytest.raises(ValueError, match="only on the 'rodas5p_replay' lane"):
+    with pytest.raises(ValueError, match="engine 'vern7_replay' has none"):
         gradsolve.grad_closure(_NonStiffDecay(), _NS_Y0, _NS_P0, engine="vern7_replay",
                              wrt="params", saveat=ts, saveat_dense=True)

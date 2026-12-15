@@ -3,8 +3,9 @@
 Scope: f32 covers the
 registered Warp-field route only — warp record -> JAX replay, nonstiff (``warp_ode`` +
 ``tsit5_step``) and stiff (``warp_rosenbrock`` + ``rosenbrock23_step``). The general-RHS host
-recorder (``gradsolve.solvers.tsit5_replay``) is hard-coded f64 throughout and stays f64;
-asking it for f32 raises rather than silently returning a f64 result under an f32 label.
+recorder (``gradsolve.solvers.tsit5_replay``) was f64 only when this file was written; it now also records in f32 on the
+device recorder (tests/test_f32_general_replay.py). The fixed scans stay f64 and asking them for f32 raises rather than
+silently returning a f64 result under an f32 label.
 
 Test cells (the same cells are used on CPU and GPU):
 
@@ -168,16 +169,20 @@ def test_f32_record_and_closure_are_float32_stiff():
     assert out.dtype == jnp.float32
 
 
-def test_f32_is_rejected_on_the_general_rhs_lane():
-    """The general-RHS host recorder is f64 throughout. Asking it for f32 must raise: a
-    silent f64 result under an f32 label would misreport the precision actually used."""
+def test_f32_runs_on_the_general_rhs_lane_and_is_rejected_on_the_fixed_scans():
+    """The general-RHS record-and-replay lanes record their mesh in f32 on the device recorder and replay in f32
+    (tests/test_f32_general_replay.py). The fixed scans cannot honour f32, so they still raise: a silent f64 result
+    under an f32 label would misreport the precision actually used."""
     problem = LinearDecay()
     y0 = np.tile(np.array([1.0, 2.0]), (4, 1))
     params = np.full((4, 1), 0.5)
 
+    closure = gradsolve.grad_closure(problem, y0, params, engine="warp_replay", precision="float32")
+    assert closure.route.actual == "tsit5_replay"
+    assert closure(jnp.asarray(params, dtype=jnp.float32)).dtype == jnp.float32
+
     with pytest.raises(ValueError, match="float32"):
-        gradsolve.grad_closure(problem, y0, params, engine="warp_replay",
-                             precision="float32")
+        gradsolve.grad_closure(problem, y0, params, engine="fixed_step_tsit5", precision="float32")
 
 
 def test_unknown_precision_raises():

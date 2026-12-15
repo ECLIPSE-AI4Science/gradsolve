@@ -22,6 +22,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from gradsolve.solvers.initial_step import initial_step_estimate
 from gradsolve.solvers.method import ERR_FLOOR, FAC_MAX, FAC_MIN, SAFETY
 from gradsolve.solvers.rodas5p_step import (
     RODAS5P_METHOD,
@@ -61,13 +62,14 @@ class _Carry(NamedTuple):
     i_save: jax.Array
     ys: jax.Array
     status: jax.Array
+    restarted: Optional[jax.Array] = None
 
 
 def rodas5p_solve_saveat(f: Callable, t0, y0, ts, p, *, rtol, atol, norm_idx=None, dt0=None,
                          max_steps: int = 16384, beta1: float = RODAS5P_METHOD.beta1,
                          beta2: float = RODAS5P_METHOD.beta2, jac=None,
                          solve_w: Optional[Callable] = lu_solve_w,
-                         save_fn: Optional[Callable] = None) -> SaveatResult:
+                         save_fn: Optional[Callable] = None, start_restart: bool = False) -> SaveatResult:
     """Integrate ``y' = f(t, y, p)`` from ``(t0, y0)`` to ``ts[-1]`` with adaptive Rodas5P; return the solution at ``ts``.
 
     Parameters
@@ -104,6 +106,11 @@ def rodas5p_solve_saveat(f: Callable, t0, y0, ts, p, *, rtol, atol, norm_idx=Non
         factorization per step. None solves each of the 8 stages with ``jnp.linalg.solve``.
     save_fn : callable, optional
         ``save_fn(t, y) -> array``: what is stored at each save time instead of the full state.
+    start_restart : bool
+        When True, a non-finite attempt before the first accepted step is followed, once, by the initial-step
+        estimate (:mod:`gradsolve.solvers.initial_step`) instead of the fixed shrink. The default False keeps the fixed
+        shrink throughout (the previous behaviour, bit for bit). Use True for stiff problems with a fast initial
+        transient (a first step of one hundredth of the horizon is then far too long); ``record_rodas5p`` defaults to True.
 
     Returns
     -------
@@ -173,6 +180,11 @@ def rodas5p_solve_saveat(f: Callable, t0, y0, ts, p, *, rtol, atol, norm_idx=Non
         attempts = c.attempts + jnp.where(degenerate, 0, 1)
         status = jnp.where(degenerate, 2, c.status)
         status = jnp.where((status == 0) & (attempts >= max_steps) & ~(accept & last), 1, status)
+        # A non-finite attempt before the first accepted step, with no restart yet: leave the inner loop so that the
+        # outer loop continues from the initial-step estimate. Later non-finite attempts shrink as before.
+        if start_restart:
+            need = ~finite & ~c.accepted_any & ~c.restarted & ~degenerate
+            status = jnp.where(need & (status == 0), 4, status)
         return _Carry(
             t=jnp.where(accept, t_new, c.t),
             y=jnp.where(accept, y_next, c.y),
@@ -185,10 +197,22 @@ def rodas5p_solve_saveat(f: Callable, t0, y0, ts, p, *, rtol, atol, norm_idx=Non
             i_save=i_new,
             ys=ys_new,
             status=status,
+            restarted=c.restarted,
         )
 
     c0 = _Carry(t=t0, y=y0, h=h0, err_prev=jnp.asarray(1.0, dtype), accepted_any=jnp.bool_(False),
                 n_acc=jnp.int32(0), n_rej=jnp.int32(0), attempts=jnp.int32(0), i_save=i0, ys=ys_init,
-                status=jnp.int32(0))
+                status=jnp.int32(0),
+                restarted=jnp.bool_(False) if start_restart else None)
+
     c = jax.lax.while_loop(cond, body, c0)
+    if start_restart:
+        # A trajectory that left the loop for the initial-step estimate continues from it in a second pass of the
+        # same loop; the first pass is unchanged, so every other trajectory reproduces the previous output bit for bit.
+        fix = c.status == 4
+        h_est = initial_step_estimate(f, c.t, c.y, p, rtol, atol, t_end, idx=idx)
+        use = fix & jnp.isfinite(h_est) & (h_est > 0)
+        c = c._replace(h=jax.lax.stop_gradient(jnp.where(use, h_est, c.h)), restarted=c.restarted | fix,
+                       status=jnp.where(fix, 0, c.status))
+        c = jax.lax.while_loop(cond, body, c)
     return SaveatResult(ys=c.ys, n_accepted=c.n_acc, n_rejected=c.n_rej, status=c.status)

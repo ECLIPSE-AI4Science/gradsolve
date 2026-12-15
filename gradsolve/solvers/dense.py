@@ -39,6 +39,14 @@ new tableau: every lane reuses the step function it already integrates with, so 
 Rosenbrock and order-1 IMEX lanes get the same treatment for free rather than each needing
 its own interpolant.
 
+Since v0.3 the Tsit5 lanes are the exception. The fused Tsit5 kernel and its record-and-replay
+twin (``warp_replay.replay_solve_saveat_jax``, behind ``warp_ode``, ``warp_replay`` and
+``tsit5_replay``) emit saved states from Tsitouras' order-4 continuous extension of each
+bracketing step (``tsit5_step.tsit5_dense_eval`` through :func:`scan_saveat_dense_one`), with no
+field evaluation per saved time -- which is what makes dense output nearly free inside the
+kernel. The mesh is untouched, a save on a mesh node is the node state, and both twins evaluate
+the same polynomial so they agree to the FMA floor. Every other lane still re-steps.
+
 Two subtleties, both essential:
 
 * **dt == 0 padding.** Replay meshes are zero-padded to a common length S. A padding step is
@@ -171,7 +179,8 @@ def scan_saveat_dense_one(f, p, t0, y0, dts, ts, stages_fn, weights_fn):
     extra solver step. Deletes the ``k`` post-scan re-steps; costs ~5*k*dim per step instead
     of ~2*k*dim in the mask.
 
-    Not a generic interpolant: this is Rodas5P's published order-4 continuous extension (see
+    Not a generic interpolant: this is the method's published order-4 continuous extension
+    (Rodas5P's, or Tsit5's of Tsitouras 2011, by the ``stages_fn``/``weights_fn`` pair passed; see
     the module docstring for why a generic cubic Hermite is not used); covered by
     tests/test_rodas5p_dense_saveat.py.
 

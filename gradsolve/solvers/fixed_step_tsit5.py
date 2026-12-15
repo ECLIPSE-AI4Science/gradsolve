@@ -161,6 +161,31 @@ def solve_jax_saveat(problem, y0, params, saveat, *, n_steps: int = DEFAULT_N_ST
     return vmap_saveat(problem.f_jax, problem.t0, y0, params, dts, saveat, tsit5_step)
 
 
+# Jitted solve callables, one per (problem, n_steps). ``solve`` used to build a new ``jax.jit`` object on every call,
+# which XLA cannot recognise as the program it already compiled, so every call paid the trace and compile. The entry
+# keeps ``problem`` alive so its id cannot be reused by another object while the entry lives. The key holds the horizon
+# (``t0``, ``t1``) because ``solve_jax`` bakes it into the program; ``f_jax`` is assumed pure, as for the device recorder's
+# cache in ``record_jax``: state that ``f_jax`` reads from ``problem`` and that changes between calls is not seen.
+# The cache is bounded (oldest entry dropped first).
+_JIT_CACHE: dict = {}
+_JIT_CACHE_MAX = 64
+
+
+def _jitted_solve(problem, n_steps: int):
+    """The jitted ``(y0, params) -> y_final`` of ``solve_jax`` for this problem and step count, built once."""
+    import jax
+
+    key = (id(problem), int(n_steps), float(problem.t0), float(problem.t1))
+    hit = _JIT_CACHE.get(key)
+    if hit is not None:
+        return hit[1]
+    fn = jax.jit(lambda a, b: solve_jax(problem, a, b, n_steps=n_steps))
+    if len(_JIT_CACHE) >= _JIT_CACHE_MAX:
+        _JIT_CACHE.pop(next(iter(_JIT_CACHE)))
+    _JIT_CACHE[key] = (problem, fn)
+    return fn
+
+
 def solve(
     problem: Problem,
     y0: np.ndarray,
@@ -190,7 +215,7 @@ def solve(
     y0j = jax.device_put(jnp.asarray(y0, dtype=jnp.float64), dev)
     pj = jax.device_put(jnp.asarray(params, dtype=jnp.float64), dev)
 
-    yf = jax.jit(lambda a, b: solve_jax(problem, a, b, n_steps=n_steps))(y0j, pj)
+    yf = _jitted_solve(problem, n_steps)(y0j, pj)
     yf = np.asarray(jax.block_until_ready(yf))
 
     n = y0.shape[0]

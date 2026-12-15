@@ -55,14 +55,20 @@ def replay_solve_jax(problem, y0, params, dts_padded, n_steps=None, remat=False)
     return jax.vmap(one_traj)(jnp.asarray(y0), jnp.asarray(params), jnp.asarray(dts_padded))
 
 
-def replay_solve_saveat_jax(problem, y0, params, dts_padded, ts, remat=False):
+def replay_solve_saveat_jax(problem, y0, params, dts_padded, ts, remat=False, dense=True):
     """Dense-output form of :func:`replay_solve_jax`: ``-> (y_final[n,dim], ys[n,k,dim])``.
 
-    Replays the SAME frozen mesh with the SAME per-step arithmetic (``tsit5_step``) and
-    emits the states at ``ts`` by re-stepping from each bracketing step to the exact
-    requested time (see ``gradsolve.solvers.dense``). The
-    zero-padded tail is skipped by construction — a padding step spans dt == 0 and so
-    brackets no output time. ``ts`` must already be validated against the domain.
+    Replays the SAME frozen mesh with the SAME per-step arithmetic (``tsit5_stages_and_dense``,
+    byte-identical to ``tsit5_step``) and emits the states at ``ts`` from each bracketing
+    step's Tsitouras order-4 continuous extension (``tsit5_dense_eval``) — the same polynomial
+    the fused Tsit5 kernel evaluates in registers, so fused and replayed dense output agree to
+    the FMA floor (see ``gradsolve.solvers.dense``). The zero-padded tail is skipped by
+    construction — a padding step spans dt == 0 and so brackets no output time. ``ts`` must
+    already be validated against the domain.
+
+    ``dense=False`` instead re-steps one ``tsit5_step`` from each bracketing step's left node to
+    the save time (bracket-and-re-step, ``gradsolve.solvers.dense.vmap_saveat``): the 0.6.x
+    saves, six field evaluations more per save.
 
     ``remat`` is accepted for interface parity with ``replay_solve_jax`` and is currently
     NOT applied here: the dense lane's carry holds the k outputs, which a per-step
@@ -70,9 +76,18 @@ def replay_solve_saveat_jax(problem, y0, params, dts_padded, ts, remat=False):
     measured. Stated rather than silently ignored.
     """
     del remat
-    from gradsolve.solvers.dense import vmap_saveat
+    if not dense:
+        # Re-step saves (the 0.6.x rule): one tsit5_step from each bracketing step's left node
+        # to the save time, through dense.vmap_saveat; the twin of the fused kernel's
+        # dense=False body.
+        from gradsolve.solvers.dense import vmap_saveat
 
-    return vmap_saveat(problem.f_jax, problem.t0, y0, params, dts_padded, ts, tsit5_step)
+        return vmap_saveat(problem.f_jax, problem.t0, y0, params, dts_padded, ts, tsit5_step)
+    from gradsolve.solvers.dense import vmap_saveat_dense
+    from gradsolve.solvers.tsit5_step import tsit5_dense_eval, tsit5_stages_and_dense
+
+    return vmap_saveat_dense(problem.f_jax, problem.t0, y0, params, dts_padded, ts,
+                             tsit5_stages_and_dense, tsit5_dense_eval)
 
 
 def replay_solve_rosenbrock_saveat_jax(problem, y0, params, dts_padded, ts, remat=False):
@@ -118,8 +133,21 @@ def _require_x64_for_f64(precision, what):
         )
 
 
+def _resolve_record_mode(record_mode, device):
+    """The record mode a call uses. An explicit ``"host"`` / ``"device"`` is kept. ``None`` (the default of
+    the entry points below) gives ``"device"`` when the Warp device is CUDA and JAX runs on a GPU (the trimmed
+    record then goes to JAX through DLPack without the full-buffer host copy), and ``"host"`` otherwise.
+    The two modes give bit-identical step sizes (the mesh); only the route of the bytes differs. Where the replay runs
+    can differ: see ``record``."""
+    if record_mode is not None:
+        return record_mode
+    if str(device).startswith("cuda") and jax.default_backend() != "cpu":
+        return "device"
+    return "host"
+
+
 def record(problem, y0, params, *, rtol=1e-6, atol=1e-9, max_steps=4096, device="cpu",
-           record_mode="host", record_transport="dlpack", precision="float64",
+           record_mode=None, record_transport="dlpack", precision="float64",
            tableau="tsit5"):
     """Concrete (non-traced) Warp forward with ``record=1``.
 
@@ -136,16 +164,21 @@ def record(problem, y0, params, *, rtol=1e-6, atol=1e-9, max_steps=4096, device=
     ``y_warp``/``n_acc`` are host numpy in BOTH modes (tiny; needed for accuracy
     checks). ``dts_padded``:
 
-    * ``record_mode="host"`` (default, unchanged): the kernel's ``[max_steps, n]``
+    * ``record_mode=None`` (default): ``"device"`` on a CUDA device with a JAX GPU backend,
+      ``"host"`` otherwise (see ``_resolve_record_mode``).
+    * ``record_mode="host"``: the kernel's ``[max_steps, n]``
       record round-trips through host numpy, trimmed + transposed here -> numpy.
     * ``record_mode="device"``: ``warp_ode._record_handoff`` hands the
       trimmed ``[S, n]`` record to JAX without the full-buffer D2H
       (``record_transport`` = "dlpack" zero-copy | "pinned" trimmed copy); the
       transpose to ``[n, S]`` happens IN JAX (``jnp.transpose`` — a device op on
-      CUDA) -> jax.Array, bit-identical to host mode's values.
+      CUDA) -> jax.Array, bit-identical to host mode's values (the mesh).
+      The device-mode array lives on the Warp device, and a JAX replay over it runs there: with a CPU Warp
+      device and a GPU JAX backend the replay runs on the CPU, while a host-mode record goes to JAX's default device.
     """
     np_dtype = _run_dtype(precision)
     _require_x64_for_f64(precision, "record-and-replay adjoint")
+    record_mode = _resolve_record_mode(record_mode, device)
     routed = warp_ode._field_for(problem)
     if routed is None:
         raise ValueError(
@@ -187,8 +220,8 @@ def record(problem, y0, params, *, rtol=1e-6, atol=1e-9, max_steps=4096, device=
 
 def make_replay_kernel(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
                        max_steps=4096, device="cpu",
-                       record_mode="host", record_transport="dlpack", remat=False,
-                       saveat=None, precision="float64", tableau="tsit5"):
+                       record_mode=None, record_transport="dlpack", remat=False,
+                       saveat=None, precision="float64", tableau="tsit5", dense=True):
     """Record ONCE at concrete ``(y0, params0)``; return ``(y0, params) -> y_final``.
 
     The two-argument form of ``make_replay_closure`` — the frozen mesh is baked in, but
@@ -201,7 +234,9 @@ def make_replay_kernel(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
 
     ``saveat`` (validated output times, or None): when set the kernel returns
     ``(y_final[n,dim], ys[n,k,dim])`` — the dense states are streamed off the SAME frozen
-    mesh, so a time-series loss differentiates exactly as a final-state loss does.
+    mesh, so a time-series loss differentiates exactly as a final-state loss does. ``dense``
+    (Tsit5 only): ``True`` (default) saves from the continuous extension, ``False`` re-steps
+    (see :func:`replay_solve_saveat_jax`); Vern7 always re-steps.
 
     ``precision``: "float64" (default) or "float32". f32 records the mesh with the f32 Warp
     kernel (exactly half the record buffer's bytes) and replays in f32; the kernel casts its
@@ -230,14 +265,15 @@ def make_replay_kernel(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
     if saveat is not None:
         ts_j = jnp.asarray(saveat, dtype=dt)
         return lambda z, p: replay_solve_saveat_jax(
-            problem, jnp.asarray(z, dtype=dt), jnp.asarray(p, dtype=dt), dts_j, ts_j)
+            problem, jnp.asarray(z, dtype=dt), jnp.asarray(p, dtype=dt), dts_j, ts_j,
+            dense=dense)
     return lambda z, p: replay_solve_jax(
         problem, jnp.asarray(z, dtype=dt), jnp.asarray(p, dtype=dt), dts_j, remat=remat)
 
 
 def make_replay_closure(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
                         max_steps=4096, device="cpu",
-                        record_mode="host", record_transport="dlpack", remat=False,
+                        record_mode=None, record_transport="dlpack", remat=False,
                         tableau="tsit5"):
     """Entry point for the gradient-closure factory in ``gradsolve.api``: record once at
     concrete ``params0``, return a pure-JAX closure ``p -> replay(y0, p, dts_frozen)``. The
@@ -246,7 +282,8 @@ def make_replay_closure(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
     ``max_steps`` sizes the record buffer (GPU grad cells may want 2048).
     ``record_mode``/``record_transport`` select the device-resident record
     path (see ``record``); the frozen dts are bit-identical across modes, so the
-    closure's values AND gradients are too."""
+    closure's values AND gradients are too when both replays run on one platform (with a CPU
+    Warp device and a GPU JAX backend the device-mode replay runs on the CPU, see ``record``)."""
     kernel = make_replay_kernel(
         problem, y0, params0, rtol=rtol, atol=atol, max_steps=max_steps, device=device,
         record_mode=record_mode, record_transport=record_transport, remat=remat,
@@ -315,7 +352,8 @@ def replay_solve_rosenbrock_jax(problem, y0, params, dts_padded, n_steps=None, r
 
 
 def record_rosenbrock(problem, y0, params, *, rtol=1e-6, atol=1e-9, dt0=None,
-                      max_steps=50000, device="cpu", precision="float64"):
+                      max_steps=50000, device="cpu", precision="float64",
+                      record_mode="host", record_transport="dlpack"):
     """Concrete (non-traced) fused Rosenbrock23 forward with ``record=1``.
 
     Stiff analog of ``record``: host code — must NOT run inside a jit/grad trace; call it
@@ -328,8 +366,12 @@ def record_rosenbrock(problem, y0, params, *, rtol=1e-6, atol=1e-9, dt0=None,
     solves take many steps — Robertson ~3700 accepted at rtol=1e-6).
 
     Returns ``(y_warp[n,dim], n_acc[n], dts_padded[n,S])`` with ``S = max(n_acc)``: row j
-    is trajectory j's accepted-dt sequence, zero-padded past ``n_acc[j]`` (host numpy).
-    Raises ``RuntimeError`` naming status 1 (exhausted max_steps) or 2 (step underflow) if
+    is trajectory j's accepted-dt sequence, zero-padded past ``n_acc[j]``. ``dts_padded`` is
+    host numpy with ``record_mode="host"`` (the default here) and a jax.Array with
+    ``record_mode="device"`` (the trimmed record is handed to JAX without the full-buffer host
+    copy, as in ``record``; ``record_transport`` "dlpack" or "pinned"). The step sizes are
+    bit-identical in both modes (the mesh; where the replay runs: see ``record``). The default stays "host" for this stiff lane until the device
+    route has been timed on a card. Raises ``RuntimeError`` naming status 1 (exhausted max_steps) or 2 (step underflow) if
     any trajectory did not reach t1 — a frozen replay of an incomplete mesh is silently wrong.
     """
     np_dtype = _run_dtype(precision)
@@ -351,6 +393,7 @@ def record_rosenbrock(problem, y0, params, *, rtol=1e-6, atol=1e-9, dt0=None,
         rtol=rtol, atol=atol, dt0=dt0,
         max_steps=max_steps, record=1, device=device,
         field_key=field_key, dim=dim, precision=precision,
+        record_mode=record_mode, record_transport=record_transport,
     )
     if np.any(status != 0):
         bad = np.flatnonzero(status != 0)
@@ -366,13 +409,17 @@ def record_rosenbrock(problem, y0, params, *, rtol=1e-6, atol=1e-9, dt0=None,
             f"(rows {bad[:8].tolist()}...) exhausted max_steps={max_steps} before t1 — "
             "the recorded dt sequence is incomplete and a frozen replay of it would be "
             "silently wrong.")
-    s = int(np.max(n_acc)) if n_acc.size else 0
-    dts_padded = np.ascontiguousarray(dts[:s, :].T)  # [n, S], zero-padded per row
+    if record_mode == "device":
+        dts_padded = jnp.transpose(jnp.asarray(dts))  # [n, S] jax.Array, trimmed by the handoff
+    else:
+        s = int(np.max(n_acc)) if n_acc.size else 0
+        dts_padded = np.ascontiguousarray(dts[:s, :].T)  # [n, S], zero-padded per row
     return y_warp, n_acc, dts_padded
 
 
 def make_rosenbrock_replay_closure(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
-                                   dt0=None, max_steps=50000, device="cpu", remat=False):
+                                   dt0=None, max_steps=50000, device="cpu", remat=False,
+                                   record_mode="host", record_transport="dlpack"):
     """Stiff grad entry: record ONCE at concrete ``params0`` via the fused Rosenbrock23
     kernel, return a pure-JAX closure ``p -> replay(y0, p, dts_frozen)``. The closure is
     jit/grad-safe; gradients are exact for the FROZEN step sequence recorded at
@@ -386,25 +433,28 @@ def make_rosenbrock_replay_closure(problem, y0, params0, *, rtol=1e-6, atol=1e-9
     ``max_steps`` sizes the record buffer (stiff solves take many steps)."""
     kernel = make_rosenbrock_replay_kernel(
         problem, y0, params0, rtol=rtol, atol=atol, dt0=dt0, max_steps=max_steps,
-        device=device, remat=remat)
+        device=device, remat=remat, record_mode=record_mode, record_transport=record_transport)
     y0_j = jnp.asarray(y0)
     return lambda p: kernel(y0_j, p)
 
 
 def make_rosenbrock_replay_kernel(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
                                   dt0=None, max_steps=50000, device="cpu", remat=False,
-                                  saveat=None, precision="float64"):
+                                  saveat=None, precision="float64",
+                                  record_mode="host", record_transport="dlpack"):
     """Stiff analog of ``make_replay_kernel``: record ONCE at concrete ``(y0, params0)``
     via the fused Rosenbrock23 kernel; return ``(y0, params) -> y_final`` replaying the
     frozen mesh with both arguments free (the routed API's ``wrt=`` builder).
 
     ``saveat`` (validated output times, or None): when set the kernel returns
     ``(y_final[n,dim], ys[n,k,dim])`` streamed off the same frozen mesh.
-    ``precision``: see ``make_replay_kernel``."""
+    ``precision``: see ``make_replay_kernel``. ``record_mode`` / ``record_transport``: see
+    ``record_rosenbrock`` (default "host")."""
     dt = _run_dtype(precision)
     _, _n_acc, dts_padded = record_rosenbrock(
         problem, y0, params0, rtol=rtol, atol=atol, dt0=dt0, max_steps=max_steps,
-        device=device, precision=precision)
+        device=device, precision=precision,
+        record_mode=record_mode, record_transport=record_transport)
     dts_j = jnp.asarray(dts_padded, dtype=dt)
     if saveat is not None:
         ts_j = jnp.asarray(saveat, dtype=dt)

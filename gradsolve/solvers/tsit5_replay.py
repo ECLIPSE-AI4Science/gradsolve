@@ -28,7 +28,7 @@ import numpy as np
 
 from gradsolve.base import SolveResult
 from gradsolve.solvers.method import TSIT5_METHOD
-from gradsolve.solvers.record_jax import choose_recorder, record_adaptive_jax
+from gradsolve.solvers.record_jax import choose_recorder, record_adaptive_jax, run_dtype
 from gradsolve.solvers.tsit5_step import ERR_FLOOR, FAC_MAX, FAC_MIN, ORDER_EXP, SAFETY
 from gradsolve.warp.warp_replay import replay_solve_jax
 
@@ -114,6 +114,13 @@ def tsit5_adaptive(f, y0, t0, t1, rtol, atol, dt0, max_steps):
         e = h * (_E1 * k1 + _E2 * k2 + _E3 * k3 + _E4 * k4 + _E5 * k5 + _E6 * k6 + _E7 * k7)
         sc = atol + rtol * np.maximum(np.abs(y), np.abs(y5))
         err = float(np.sqrt(np.mean((e / sc) ** 2)))
+        if not (np.isfinite(err) and np.all(np.isfinite(y5))):
+            # Non-finite trial (an overflow on a too-large step): a rejection that shrinks the step
+            # by FAC_MIN, the device recorder's rule. Without it NaN reaches dt through max/min and
+            # the loop spins to max_steps. Finite trials take the unchanged arithmetic below.
+            n_rej += 1
+            dt = h * FAC_MIN
+            continue
         if err <= 1.0:
             t, y, k1 = t + h, y5, k7
             dts.append(h)
@@ -125,7 +132,7 @@ def tsit5_adaptive(f, y0, t0, t1, rtol, atol, dt0, max_steps):
 
 
 def record_tsit5_jax(f, y0, params, t0, t1, *, rtol, atol, dt0=None, max_steps=50000,
-                     return_rejected=False, recorder="auto"):
+                     return_rejected=False, recorder="auto", precision="float64"):
     """Record the accepted adaptive Tsit5 mesh for an arbitrary RHS ``f(t, y, p)``.
 
     Returns ``(y_finals[n, D], dts_padded[n, S], n_acc[n])`` with ``S = max(n_acc)``;
@@ -140,7 +147,11 @@ def record_tsit5_jax(f, y0, params, t0, t1, *, rtol, atol, dt0=None, max_steps=5
     ``recorder`` selects the mesh recorder (``choose_recorder``): ``"host"`` is this numpy
     loop, ``"jax"`` is the vmapped device loop ``record_adaptive_jax``, and the default
     ``"auto"`` picks the device recorder on a GPU or for ``n >= 32``.
+
+    ``precision``: ``"float64"`` (default, unchanged) or ``"float32"``. float32 records on the device recorder in
+    float32 and returns float32 arrays (the numpy loop is float64).
     """
+    dtype = run_dtype(precision)
     y0 = np.asarray(y0, dtype=np.float64)
     params = np.asarray(params, dtype=np.float64)
     if y0.ndim == 1:
@@ -151,9 +162,10 @@ def record_tsit5_jax(f, y0, params, t0, t1, *, rtol, atol, dt0=None, max_steps=5
     if dt0 is None:
         dt0 = (t1 - t0) / 100.0
 
-    if choose_recorder(n, recorder) == "jax":
+    if choose_recorder(n, recorder, precision) == "jax":
         yf, dts, n_acc, n_rej = record_adaptive_jax(
-            TSIT5_METHOD, f, y0, params, t0, t1, rtol=rtol, atol=atol, dt0=dt0, max_steps=max_steps)
+            TSIT5_METHOD, f, y0, params, t0, t1, rtol=rtol, atol=atol, dt0=dt0, max_steps=max_steps,
+            dtype=dtype)
         return (yf, dts, n_acc, n_rej) if return_rejected else (yf, dts, n_acc)
 
     f_jit = jax.jit(lambda t, yy, p: f(t, yy, p))  # explicit RK -> no Jacobian needed
@@ -190,7 +202,7 @@ def record_tsit5_jax(f, y0, params, t0, t1, *, rtol, atol, dt0=None, max_steps=5
 
 
 def make_tsit5_frozen_mesh_kernel(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
-                                  max_steps=50000, saveat=None):
+                                  max_steps=50000, saveat=None, precision="float64", dense=True):
     """Record the Tsit5 mesh once at ``(y0, params0)``; return ``(y0, params) -> y_final``.
 
     The two-argument form of ``make_tsit5_frozen_mesh_closure``: the frozen mesh is baked
@@ -200,8 +212,13 @@ def make_tsit5_frozen_mesh_kernel(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
     the same frozen-controller caveat as ``params`` (see the module docstring).
 
     ``saveat`` (validated output times, or None): when set the kernel returns
-    ``(y_final[n,dim], ys[n,k,dim])`` — dense states streamed off the same frozen mesh.
+    ``(y_final[n,dim], ys[n,k,dim])`` — dense states streamed off the same frozen mesh;
+    ``dense`` as in :func:`gradsolve.warp.warp_replay.replay_solve_saveat_jax`.
+
+    ``precision="float32"``: the mesh is recorded in float32 on the device recorder and the replay
+    runs in float32 (inputs are cast to it); the default float64 path is unchanged.
     """
+    dtype = run_dtype(precision)
     y0 = np.asarray(y0, dtype=np.float64)
     params0 = np.asarray(params0, dtype=np.float64)
     if y0.ndim == 1:
@@ -209,14 +226,16 @@ def make_tsit5_frozen_mesh_kernel(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
     if params0.ndim == 1:
         params0 = params0[None, :]
     _yf, dts_padded, _n_acc = record_tsit5_jax(
-        problem.f_jax, y0, params0, problem.t0, problem.t1, rtol=rtol, atol=atol, max_steps=max_steps)
-    dts_j = jnp.asarray(dts_padded)
+        problem.f_jax, y0, params0, problem.t0, problem.t1, rtol=rtol, atol=atol, max_steps=max_steps,
+        precision=precision)
+    cast = jnp.asarray if dtype is np.float64 else (lambda a: jnp.asarray(a, dtype=jnp.float32))
+    dts_j = cast(dts_padded)
     if saveat is not None:
         from gradsolve.warp.warp_replay import replay_solve_saveat_jax
-        ts_j = jnp.asarray(saveat)
-        return lambda z, p: replay_solve_saveat_jax(
-            problem, jnp.asarray(z), jnp.asarray(p), dts_j, ts_j)
-    return lambda z, p: replay_solve_jax(problem, jnp.asarray(z), jnp.asarray(p), dts_j)
+        ts_j = cast(saveat)
+        return lambda z, p: replay_solve_saveat_jax(problem, cast(z), cast(p), dts_j, ts_j,
+                                                    dense=dense)
+    return lambda z, p: replay_solve_jax(problem, cast(z), cast(p), dts_j)
 
 
 def make_tsit5_frozen_mesh_closure(problem, y0, params0, *, rtol=1e-6, atol=1e-9, max_steps=50000):

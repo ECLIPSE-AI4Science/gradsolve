@@ -1,8 +1,8 @@
 # gradsolve API reference
 
 gradsolve is a library of differentiable ensemble solvers for differential equations on
-GPUs, written in JAX. This page documents its public interface: the two entry points
-(`solve`, `grad_closure`), the `Problem` protocol your model must satisfy, the `SolveResult`
+GPUs, written in JAX. This page documents its public interface: the entry points
+(`solve`, `grad_closure`, `solve_sensitivity`), the `Problem` protocol your model must satisfy, the `SolveResult`
 it returns, and the engine registry the routing layer dispatches to. For the project
 overview and installation instructions see the [README](https://github.com/ECLIPSE-AI4Science/gradsolve#readme) and the
 [quickstart](quickstart.md).
@@ -30,7 +30,7 @@ def solve(
     params,
     *,
     saveat=None,                       # dense/time-grid output; see the saveat section below
-    saveat_dense: bool = False,
+    saveat_dense: bool | None = None,  # how saves are computed; see the saveat section below
     engine: str = "auto",
     fused: str | bool = "auto",
     rtol: float = 1e-6,
@@ -80,7 +80,7 @@ def grad_closure(
     *,
     wrt="params",                      # 'params' | 'y0' | ('y0', 'params')
     saveat=None,                       # dense/time-grid output; see the saveat section below
-    saveat_dense: bool = False,
+    saveat_dense: bool | None = None,  # how saves are computed; see the saveat section below
     precision: str = "float64",        # see the precision section below
     engine: str = "auto",
     fused: str | bool = "auto",
@@ -171,15 +171,24 @@ loss = lambda p: jnp.mean((final_states(p) - observations) ** 2)
 gradient = jax.grad(loss)(jnp.asarray(params))
 ```
 
-**Saved states are integrated, not interpolated, by default.** The engine records which step
-brackets each requested time, then takes one genuine step of its own method to exactly that
-time. So a saved state has the same accuracy as the final state; no interpolant is involved,
-which matters because an adaptive controller takes wide steps where the problem is easy.
+**How a saved state is computed.** The engine records which step brackets each requested time.
+Then one of two rules gives the state there:
 
-`saveat_dense=True` (requires `saveat`) evaluates the method's own continuous extension at
-each save time instead of taking an extra step to it, which saves one solver step per
-requested time at some cost in accuracy; it is implemented on `rodas5p_replay` only and
-raises `ValueError` on any other engine.
+- the method's own continuous extension: a polynomial in the step's stage vectors, evaluated at
+  the requested time with no extra right-hand-side evaluation (Tsit5: the order-4 extension of
+  Tsitouras 2011; Rodas5P: its published order-4 extension);
+- a re-step: one genuine step of the method from the step's left node to exactly that time
+  (fifth order for Tsit5, six more right-hand-side evaluations per saved time).
+
+`saveat_dense` (requires `saveat`) chooses the rule. `None` (the default) takes each engine's own:
+the continuous extension on the Tsit5 engines (`warp_ode`, `warp_replay`, `tsit5_replay`, and
+`solve_sensitivity` with `tableau="tsit5"`), the re-step everywhere else. `True` asks for the
+continuous extension; it is accepted on the Tsit5 engines and `rodas5p_replay`, and raises
+`ValueError` on an engine without a published one (a generic interpolant is not offered, because
+an adaptive controller takes wide steps where the problem is easy). `False` re-steps on every
+engine and reproduces the saves of gradsolve 0.6.x, which re-stepped on the Tsit5 engines too.
+Both rules are accurate to the order of the tolerance; the final state and the mesh do not
+depend on the choice.
 
 Dense output adds memory independent of the step count: beyond the mesh and tape, the scan
 carries only the active bracket and the `k` outputs, about `k*n*dim*8` bytes. The full
@@ -195,18 +204,18 @@ Warp kernels** (in one launch, since L2):
 
 | engine | `saveat` |
 |---|---|
-| `tsit5_replay`, `warp_replay` (nonstiff record-and-replay) | yes |
-| `rodas5p_replay` (stiff record-and-replay; also the only engine accepting `saveat_dense`) | yes |
+| `tsit5_replay`, `warp_replay` (nonstiff record-and-replay; continuous extension by default) | yes |
+| `rodas5p_replay` (stiff record-and-replay; accepts `saveat_dense=True`) | yes |
 | `vern7_replay` (nonstiff, explicit `engine=` only) | yes |
 | `fixed_step_tsit5` (10k-step scan) | yes |
-| `warp_ode`, `warp_vern7` (fused explicit; one launch, in-kernel re-step) | yes, single launch |
+| `warp_ode`, `warp_vern7` (fused explicit; one launch, in-kernel dense output: Tsit5 interpolates, Verner 7 re-steps) | yes, single launch |
 | `warp_rosenbrock` replay (stiff, via `grad_closure`) | yes |
 | `fixed_step_imex` (order-1) | yes |
 | fused stiff `warp_rosenbrock` (via `solve`), `cuda_tsit5`, `diffrax` | **no** — `ValueError` |
 
 `fixed_step_imex` is first order, so saved states carry its lower accuracy. `solve(engine="warp_ode"`
 or `"warp_vern7", saveat=ts)` on a registered field carries the dense output in one kernel launch
-(each thread re-steps from the accepted step's left node to reach a saved time), rerouting to the
+(each Tsit5 thread evaluates the accepted step's order-4 continuous extension from its stage registers, or re-steps with `saveat_dense=False`; each Verner 7 thread re-steps from the step's left node), rerouting to the
 record-and-replay lane on an unregistered field. The fused stiff kernel (`warp_rosenbrock` via
 `solve`) and the `cuda_tsit5` engine hold the integration in registers and emit a final state;
 diffrax has its own `SaveAt` which this API deliberately does not wire. Naming one of those three
@@ -216,9 +225,10 @@ explicitly with `saveat` set raises `ValueError` rather than silently ignoring t
 
 ### `precision`: float32 record and replay
 
-`precision="float32"` records the step mesh with the f32 Warp kernel and replays in f32.
-The closure casts its inputs to the run precision, so the arithmetic is the one you asked
-for rather than whatever your dtypes happened to promote to.
+`precision="float32"` records the step mesh in f32 and replays in f32. On a registered field
+the mesh comes from the f32 Warp kernel; on the general-RHS lanes it comes from the device
+recorder run in f32. The closure casts its inputs to the run precision, so the arithmetic is
+the one you asked for rather than whatever your dtypes happened to promote to.
 
 With a registered field and Warp installed — here the built-in Lorenz field, reached by giving
 the quickstart's one-parameter `Lorenz` class the name `"diffeqgpu_lorenz"` (`"lorenz"` is the
@@ -237,16 +247,18 @@ loss = lambda p: jnp.sum(final_states(p) ** 2)
 gradient = jax.grad(loss)(jnp.asarray(params, jnp.float32))  # float32
 ```
 
-**Scope — the registered Warp field route only** (`warp_replay` nonstiff, `warp_rosenbrock`
-stiff). The general-RHS recorders (`tsit5_replay`, `vern7_replay`, `rodas5p_replay`) are
-float64 throughout, as are the fixed scans; none of them can honour an f32 *request*, so they
-raise `ValueError` rather than return a float64 result under an f32 label.
+**Scope.** The registered Warp field route (`warp_replay` nonstiff, `warp_rosenbrock` stiff)
+and the general-RHS record-and-replay lanes (`tsit5_replay`, `vern7_replay`, `rodas5p_replay`;
+final state and `saveat`). On the general lanes the step mesh is recorded by the device recorder,
+because the host loops are float64, so `recorder="host"` with float32 raises. The fixed scans
+and diffrax run at the dtype you pass and cannot honour an f32 *request*, so they raise
+`ValueError` rather than return a float64 result under an f32 label.
 
-On the general-RHS and fixed-step engines pass float64 `y0` and `params`; float32 inputs are
-used as given and are not cast (the run-precision cast belongs to the Warp float32 route). In
-an x64 process a plain `solve` promotes them through its float64 arithmetic, a closure returns
-a gradient at the dtype given, and `saveat` on a record-and-replay engine raises a `lax.scan`
-carry-type `TypeError`.
+With the default `precision="float64"`, pass float64 `y0` and `params` to the general-RHS and
+fixed-step engines; float32 inputs are used as given and are not cast (the run-precision cast
+belongs to `precision="float32"`). In an x64 process a plain `solve` promotes them through its
+float64 arithmetic, a closure returns a gradient at the dtype given, and `saveat` on a
+record-and-replay engine raises a `lax.scan` carry-type `TypeError`.
 
 In float32 the gradients agree with a float64 replay of the **same f32-recorded mesh** to a
 relative L2 error of at most 1e-3 with direction cosine at least 1 - 1e-6 (the bound the test
@@ -354,6 +366,89 @@ a length-`n_params` parameter vector (its own `vecP`, as the explicit kernel alr
 `n_params` for this translation is read from the batched `params` the caller already
 passes (`params` is `(n, P)`), not from the `Problem` — the library `Problem` protocol has
 no `n_params`.
+
+---
+
+## `gradsolve.solve_sensitivity`
+
+```python
+solve_sensitivity(problem, y0, params, *, rtol, atol, device=None, tableau="tsit5",
+                  saveat=None, outputs="device", split=False, order=None, saveat_dense=None)
+```
+
+With `saveat` and `tableau="tsit5"`, the saved state and sensitivities come from the continuous
+extension of the augmented step by default; `saveat_dense=False` re-steps to each saved time
+(see the saveat section).
+
+Returns the final state and its derivative with respect to the parameters from **one fused
+kernel launch**, without recording a mesh and without a backward pass. The state `y` and the
+sensitivities `S[:, k] = dy/dp_k` are integrated together as one augmented system of dimension
+`D * (1 + P)`: each sensitivity column obeys `dS_k/dt = (df/dy) S_k + df/dp_k`, which is one
+forward-mode tangent of `problem.f_jax`. The step-size controller looks at the state block
+only, so the accepted steps are those of the plain forward solve and `S` is the exact derivative
+of that discrete solution with the step sizes held fixed, the quantity the record-and-replay
+gradient (`grad_closure`) differentiates. The two agree to round-off on the CPU.
+
+```python
+import jax.numpy as jnp
+import gradsolve
+
+# y0: (n, D) initial states; params: (n, P) parameters; problem: a nonstiff Problem whose
+# f_jax(t, y, p) the fused-field translator accepts (see register_jax_field below).
+y_final, S, attempts, status = gradsolve.solve_sensitivity(
+    problem, y0, params, rtol=1e-8, atol=1e-10, device="cuda")
+# y_final: (n, D); S[i, a, k] = d y_final[i, a] / d params[i, k]; attempts: accepted + rejected
+# steps per trajectory; status: 0 for a finished trajectory (other rows are NaN).
+
+# loss gradient from S with one contraction (no autodiff through the solver):
+grad_params = jnp.einsum("na,nak->nk", dloss_dy_final, S)
+```
+
+| Argument | Meaning |
+|---|---|
+| `tableau` | `"tsit5"` (default) or `"vern7"`, as for the fused forward engines. |
+| `saveat` | Output times. The first two returned arrays become `ys[n, k, D]` and `S[n, k, D, P]`. |
+| `outputs` | `"device"` (default) returns JAX arrays with no host round trip; `"host"` returns NumPy arrays. |
+| `split` | `False`: one launch of dimension `D * (1 + P)`. `True`: one launch of dimension `2 * D` per parameter column. Use it when `D * (1 + P)` exceeds the fused kernel's register-vector limit (64 for `tsit5`, 48 for `vern7`); the call raises `RuntimeError` on a CUDA device otherwise. |
+| `device` | `None` (default): the launch runs on the device of JAX inputs, and on `"cuda"` for NumPy inputs. `"cuda"` or `"cpu"` (the same kernel on the host) name it; with JAX inputs on another device that raises `ValueError` (the inputs are not moved). |
+| `order` | `None` (default): launch in the given order. A permutation of `range(n)` (from `step_order`) or `"auto"` (computed in the same call): the inputs are gathered by it before the launch and every per-trajectory output is returned in your order, bitwise equal to the unordered call. A wrong length or a non-permutation raises `ValueError`. See below. |
+
+### `gradsolve.step_order`: sorting trajectories by cost
+
+```python
+step_order(problem, y0, params, *, rtol, atol, device=None, tableau="tsit5")
+```
+
+`device` follows the same rule as in `solve_sensitivity`.
+
+In the fused kernel one thread integrates one trajectory and the threads of a warp advance together, so a warp
+takes as long as its most expensive trajectory. `step_order` runs one float32 forward launch of the base problem
+(no sensitivity block) and returns the stable argsort of accepted plus rejected steps, as an int64 array (a JAX array
+when the launch returned device arrays, NumPy otherwise). Passing it as `order=` puts trajectories of similar cost
+in the same warp. It costs one extra launch, so compute it once per fit and reuse it while the parameters stay in the
+region where the step counts are similar. `order="auto"` computes the permutation with `step_order` on every call and
+always reorders. Ordering pays only when step counts are spread out across a large ensemble (measured on an H200 at
+`n = 10^6`: about 1.5-1.8x when the attempt counts vary by 30-40 %); when they are nearly uniform it loses (about
+0.4-0.6x, since the gather then costs more than it saves).
+
+```python
+perm = gradsolve.step_order(problem, y0, params, rtol=1e-8, atol=1e-10)
+y_final, S, attempts, status = gradsolve.solve_sensitivity(
+    problem, y0, params, rtol=1e-8, atol=1e-10, order=perm)
+```
+
+The fused forward solver `gradsolve.warp.warp_ode.solve` takes the same `order=` argument, but it gathers on the host: JAX inputs
+are copied to NumPy first, and at `n = 10^6` the gather costs more than the solve. For device-resident inputs use `solve_sensitivity`,
+which gathers on the device.
+
+A float32 `y0` runs the whole kernel in single precision. Sensitivities are with respect to
+the parameters only (not the initial state). The same mechanism backs two gradient engines
+reachable by name in `grad_closure`: `engine="fused_tangent"` (one launch) and
+`engine="fused_tangent_split"` (one launch per parameter column). Both use the Verner 7
+tableau, are float64 only, do not support `saveat` or `wrt` other than `"params"`, and are never
+chosen by `engine="auto"` (`dispatch.FUSED_TANGENT_MAX_PARAMS` is `None`). They are meant for few parameters. On a
+CUDA device the one-launch engine integrates `D * (1 + P)` states per trajectory, which must stay within 48 (the Verner 7
+register-vector limit); the split engine needs `2 * D <= 48`. A larger system is refused; use a record-and-replay engine for it.
 
 ---
 
@@ -468,6 +563,7 @@ from gradsolve.solvers.rodas5p_saveat import rodas5p_solve_saveat
 r = rodas5p_solve_saveat(f, t0, y0, ts, p, rtol=1e-6, atol=1e-10)
 r.ys            # the solution at the save times ts, shape (len(ts), D)
 r.n_accepted, r.n_rejected, r.status   # status 0: reached ts[-1]; 1: max_steps used first; 2: step size underflow
+r = rodas5p_solve_saveat(f, t0, y0, ts, p, rtol=1e-6, atol=1e-10, start_restart=True)   # stiff, fast initial transient
 ```
 
 One trajectory of adaptive Rodas5P in a `lax.while_loop`, with the solution written at the save times from Rodas5P's
@@ -712,6 +808,8 @@ rtol, atol, device) -> SolveResult` are required; `reverse` is the optional clos
 | `cuda_tsit5` | `gradsolve/cuda/cuda_tsit5.py` | non-stiff | **no** (forward-only by design) | A hand-written CUDA Tsit5 kernel exposed via `jax.ffi`, holding the whole integration in registers: the fast forward-only engine. No reverse path exists (keeping the state in registers is what makes it fast, and that layout does not admit an adjoint), so `grad_closure(engine="cuda_tsit5")` raises `ValueError` once `supports(problem)` is `True` (a registered field on a machine with CUDA). On a problem it doesn't support (no CUDA, or an unregistered field), it reroutes instead; see `.route`. |
 | `cuda_rosenbrock23` | `gradsolve/cuda/cuda_rosenbrock23.py` | stiff | **no** (forward-only by design) | The stiff analogue of `cuda_tsit5`: a hand-written CUDA forward-only fused adaptive Rosenbrock23 kernel exposed via `jax.ffi`, one thread per trajectory with an in-kernel analytic Jacobian and a single per-step LU factorisation reused across the three stage solves. Override-only and **disabled by default** (`dispatch.CUDA_ROSENBROCK23_ENABLED = False`), so the stiff, low-dimensional, forward case still routes to `warp_rosenbrock`; it is reachable only by name (`engine="cuda_rosenbrock23"`). No reverse path exists, so `grad_closure(engine="cuda_rosenbrock23")` raises; the reverse stiff engine stays `rodas5p_replay`/`warp_rosenbrock`. |
 | `fused_rosenbrock_backward` | `gradsolve/warp/fused_backward.py` | stiff | yes (genuine fused-kernel `wp.Tape` backward) | Override-only (never an `"auto"`/`choose_engine` target): forward delegates to `warp_rosenbrock.solve`; the reverse pass is the *genuine* single-kernel fused Warp Rosenbrock backward (`jax.custom_vjp`-style, via `wp.Tape`), rather than the record-and-replay scan. Kept as an explicit opt-in because it is sensitive to conditioning and roughly on par with the record-and-replay path. |
+| `fused_tangent` | `gradsolve/warp/forward_sensitivity.py` | non-stiff | yes (forward sensitivities, `jax.custom_vjp`) | Override-only (never an `"auto"`/`choose_engine` target): forward is the fused Verner 7 solve; the gradient integrates the state and its parameter derivatives in one augmented fused launch and contracts them with the output cotangent. Needs a registered or translatable field with `D * (1 + P)` within the register-vector limit. float64 only, parameters only (see `solve_sensitivity`). |
+| `fused_tangent_split` | `gradsolve/warp/forward_sensitivity.py` | non-stiff | yes (forward sensitivities, `jax.custom_vjp`) | As `fused_tangent`, with one augmented launch of dimension `2 * D` per parameter column: more launches, fewer registers per thread. |
 
 `warp_replay` appears in the tables above and in `choose_engine`'s return values but is
 **not** a key in `ENGINE_REGISTRY` — by design. It has no independent forward solve; it is

@@ -1746,6 +1746,60 @@ _F32_CUT_BEGIN = "// Controller conformance entry (tests only):"
 _F32_CUT_END = "#endif  // !__CUDACC__"
 
 
+_START_H = r"""
+  // Initial-step estimate (Hairer, Norsett and Wanner, Solving ODEs I, II.4) at the current (t, y), used once
+  // per trajectory when an attempt before the first accepted step is not finite. hfail is the failed step.
+  HD real start_h(real t, real t1, real hfail) {
+    real sc[DIM], f0[DIM], y1[DIM], f1[DIM];
+    real a0 = (real)0, a1 = (real)0;
+    for (int d = 0; d < DIM; ++d) sc[d] = atol + rtol * fabs(y[d]);
+    field(t, y, p, tab, f0);
+    for (int d = 0; d < DIM; ++d) {
+      const real q0 = y[d] / sc[d], q1 = f0[d] / sc[d];
+      a0 += q0 * q0; a1 += q1 * q1;
+    }
+    const real d0 = sqrt(a0 / (real)DIM), d1 = sqrt(a1 / (real)DIM);
+    const real h0 = (d0 < (real)1e-5 || d1 < (real)1e-5) ? (real)1e-6 : (real)0.01 * d0 / d1;
+    for (int d = 0; d < DIM; ++d) y1[d] = y[d] + h0 * f0[d];
+    field(t + h0, y1, p, tab, f1);
+    real a2 = (real)0;
+    for (int d = 0; d < DIM; ++d) {
+      const real q = (f1[d] - f0[d]) / sc[d];
+      a2 += q * q;
+    }
+    const real d2 = sqrt(a2 / (real)DIM) / h0;
+    const real dm = fmax(d1, d2);
+    const real h1 = (dm <= (real)1e-15) ? fmax((real)1e-6, h0 * (real)1e-3)
+                                        : pow((real)0.01 / dm, (real)(1.0 / 5.0));
+    real h = fmin((real)100 * h0, h1);
+    h = fmin(h, t1 - t);
+    if (!isfinite(h) || !(h > (real)0)) h = hfail * (real)FAC_MIN;   // no estimate: the bounded shrink
+    return h;
+  }
+"""
+
+
+def _start_restart_source(src: str) -> str:
+    """The opt-in start-up restart (start_restart=True): text edits of the gradsolve drive and of the two steppers
+    that drive it, each anchor required exactly once, so the default source is untouched."""
+    def once(text: str, old: str, new: str) -> str:
+        if text.count(old) != 1:
+            raise RuntimeError(f"start_restart: anchor found {text.count(old)} times: {old[:60]!r}")
+        return text.replace(old, new)
+    src = once(src, "  real err_prev = (real)1;\n  bool accepted_any = false;\n  int na = 0, nr = 0, status = -1;\n",
+               "  real err_prev = (real)1;\n  bool accepted_any = false;\n  bool restarted = false;   // GS_START_RESTART: one restart per trajectory\n"
+               "  int na = 0, nr = 0, status = -1;\n")
+    src = once(src, "      ++nr;\n      dt = h * (real)FAC_MIN;\n      s.trace(0, dt, err_prev, accepted_any ? (real)1 : (real)0);\n      continue;\n",
+               "      ++nr;\n      if (!accepted_any && !restarted) { restarted = true; dt = s.start_h(t, t1, h); }\n"
+               "      else dt = h * (real)FAC_MIN;\n      s.trace(0, dt, err_prev, accepted_any ? (real)1 : (real)0);\n      continue;\n")
+    src = once(src, "  HD bool attempt(real t, real h, real* enorm) {\n#if GS_STATS\n",
+               "#if GS_START_RESTART\n" + _START_H + "#endif\n  HD bool attempt(real t, real h, real* enorm) {\n#if GS_STATS\n")
+    src = once(src, "    *enorm = e[i];\n    return okv[i] != 0;\n  }\n",
+               "    *enorm = e[i];\n    return okv[i] != 0;\n  }\n"
+               "  HD real start_h(real, real, real h) { return h * (real)FAC_MIN; }   // no field: the bounded shrink\n")
+    return src
+
+
 def generate(pieces: Pieces, D: int, P: int, L: int = 0, *, controller: str = "gradsolve",
              norm_idx=None, psi_guard=None, psi_until=None, norm_window=None, residual_check="componentwise",
              precision: str = "float64", dim_unroll=None,
@@ -1762,7 +1816,7 @@ def generate(pieces: Pieces, D: int, P: int, L: int = 0, *, controller: str = "g
              tan_errnorm: bool = False, shared_primal: bool = False, layout: str = "thread",
              warp_field: str = "matvec", warp_linear=None, fuse_start: bool = False,
              tan_check: str = "componentwise", tan_field: str = "code", tan_late: bool = False,
-             tan_precision: str = "float64", stage_accum=None) -> Generated:
+             tan_precision: str = "float64", stage_accum=None, start_restart: bool = False) -> Generated:
     """Fill the template. ``atol_weight`` (gravitax controller only; None = unweighted, the
     default source) weights atol per norm state, see :func:`emit_norm_gravitax`. ``psi_guard`` is None (off) or ``(coef, ig2, ir2)``; ``norm_idx`` and
     ``psi_guard`` apply to the gravitax controller only. ``residual_check`` is
@@ -1790,6 +1844,11 @@ def generate(pieces: Pieces, D: int, P: int, L: int = 0, *, controller: str = "g
     ``ctrl`` (gravitax controller only): None (default) is GRAVITAX's CL_CONTROLLER exactly as
     before (byte-identical source); a dict or a preset name of :data:`CTRL_PRESETS` (e.g.
     "gravitax-cl") selects the parameterised controller, see :func:`emit_gravitax_drive`.
+    ``start_restart`` (default False: the source is exactly that of a build without the keyword): the gradsolve
+    controller's drive restarts the step size once per trajectory, when an attempt before the first accepted step is
+    not finite, at the initial-step estimate of Hairer, Norsett and Wanner (Solving ODEs I, II.4) taken at the current
+    (t, y); later non-finite attempts keep the bounded shrink. Supported for controller="gradsolve", layout="thread",
+    tangents=0 and no record / replay / trace; see :func:`_start_restart_source`.
     ``reuse_buffers`` (GS_REUSE_BUFFERS) drops three DIM-long scratch arrays from the attempt
     (the field writes straight into rhs; ya and the row scale live in ynew), same arithmetic.
     ``fuse_start`` (forward per-thread builds of generated pieces; default False, source unchanged): f (stage 1),
@@ -1931,6 +1990,14 @@ def generate(pieces: Pieces, D: int, P: int, L: int = 0, *, controller: str = "g
     ])
     if atol_weight is not None and controller != "gravitax":
         raise ValueError("atol_weight applies to the gravitax controller's norm only")
+    if start_restart:
+        if controller != "gradsolve" or layout != "thread" or nt or dt_mode:
+            raise ValueError("start_restart=True is supported for controller='gradsolve', layout='thread', tangents=0 and no "
+                             f"record / replay / trace; got controller={controller!r}, layout={layout!r}, tangents={nt}, "
+                             f"dt_mode={dt_mode!r}")
+        if ctrl is not None:
+            raise ValueError("start_restart=True takes no ctrl (the gravitax-family controller)")
+        defines += "\n#define GS_START_RESTART 1"
     if f32 and nt and (tan_check != "off" or tan_precision != "float64" or tan_late or layout != "thread"):
         # precision='float32' on a TANGENT build (opt-in): primal and tangent arithmetic, LU, inputs and outputs in
         # float (the whole kernel single precision, as a float32 forward build); per-thread layout, no tangent residual test
@@ -1974,6 +2041,8 @@ def generate(pieces: Pieces, D: int, P: int, L: int = 0, *, controller: str = "g
     left = [tok for tok, _ in fills if tok in src]
     if left:
         raise RuntimeError(f"unfilled template tokens: {left}")
+    if start_restart:
+        src = _start_restart_source(src)
     if nt and saves is not None and src_dtype == "float32" and not f32:
         src = _tan_sources_float32(src)   # dS stored as float32 like S (arithmetic stays float64)
     if nt:                # the tangent solves' residual test, after lu_residual_ok
@@ -2061,6 +2130,8 @@ def generate(pieces: Pieces, D: int, P: int, L: int = 0, *, controller: str = "g
     info = dict(pieces.info)
     if f32:
         info["precision"] = "float32"
+    if start_restart:
+        info["start_restart"] = True
     if atol_weight is not None:
         info["atol_weight"] = normalize_atol_weight(atol_weight, norm_idx, D)
     if psi_until is not None:

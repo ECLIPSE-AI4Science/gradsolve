@@ -1,8 +1,8 @@
 """vern7_replay as an opt-in routed engine (integration matrix).
 
 Asserts: engine="vern7_replay" is accepted by solve() and grad_closure(); grad wrt params, y0
-and (y0,params); saveat dense output + dense grad; precision='float32' raises (general-RHS
-recorder is f64-only, like tsit5_replay); the engine is discoverable; .route observability; and
+and (y0,params); saveat dense output + dense grad; precision='float32' runs in float32 (general-RHS
+recorder: device recorder, like tsit5_replay); the engine is discoverable; .route observability; and
 — critically — choose_engine/DECISION_MAP are unchanged (vern7_replay is never auto-routed).
 Imports only gradsolve.
 """
@@ -13,7 +13,6 @@ import importlib.util
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 
 import gradsolve
 import gradsolve.api as api
@@ -147,6 +146,7 @@ def test_vern7_replay_on_a_stiff_problem_is_silently_rerouted():
     assert ok.solver == "vern7_replay"
 
 
-def test_vern7_replay_rejects_float32():
-    with pytest.raises(ValueError, match="float32"):
-        gradsolve.grad_closure(_Decay(), Y0, P0, engine="vern7_replay", precision="float32")
+def test_vern7_replay_float32_runs_in_float32():
+    closure = gradsolve.grad_closure(_Decay(), Y0, P0, engine="vern7_replay", precision="float32")
+    out = closure(jnp.asarray(P0, dtype=jnp.float32))
+    assert out.dtype == jnp.float32 and bool(jnp.all(jnp.isfinite(out)))

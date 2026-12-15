@@ -21,7 +21,7 @@ import numpy as np
 
 from gradsolve.base import SolveResult
 from gradsolve.solvers.method import record_adaptive
-from gradsolve.solvers.record_jax import choose_recorder, record_adaptive_jax
+from gradsolve.solvers.record_jax import choose_recorder, record_adaptive_jax, run_dtype
 from gradsolve.solvers.vern7_step import VERN7_METHOD, vern7_advance
 
 name = "vern7_replay"
@@ -33,7 +33,8 @@ def supports(problem) -> bool:
     return not problem.is_stiff
 
 
-def record_vern7(f, y0, params, t0, t1, *, rtol, atol, dt0=None, max_steps=50000, recorder="auto"):
+def record_vern7(f, y0, params, t0, t1, *, rtol, atol, dt0=None, max_steps=50000, recorder="auto",
+                 precision="float64"):
     """Record the accepted adaptive Vern7 mesh for an arbitrary RHS ``f(t, y, p)``.
 
     Returns ``(y_finals[n, D], dts_padded[n, S], n_acc[n])`` with ``S = max(n_acc)``;
@@ -44,7 +45,10 @@ def record_vern7(f, y0, params, t0, t1, *, rtol, atol, dt0=None, max_steps=50000
     ``recorder`` selects the mesh recorder (``choose_recorder``): ``"host"`` is this numpy
     loop, ``"jax"`` is the vmapped device loop ``record_adaptive_jax``, and the default
     ``"auto"`` picks the device recorder on a GPU or for ``n >= 32``.
+
+    ``precision``: ``"float64"`` (default, unchanged) or ``"float32"`` (device recorder, float32 arrays).
     """
+    dtype = run_dtype(precision)
     y0 = np.asarray(y0, dtype=np.float64)
     params = np.asarray(params, dtype=np.float64)
     if y0.ndim == 1:
@@ -55,9 +59,10 @@ def record_vern7(f, y0, params, t0, t1, *, rtol, atol, dt0=None, max_steps=50000
     if dt0 is None:
         dt0 = (t1 - t0) / 100.0
 
-    if choose_recorder(n, recorder) == "jax":
+    if choose_recorder(n, recorder, precision) == "jax":
         yf, dts, n_acc, _n_rej = record_adaptive_jax(
-            VERN7_METHOD, f, y0, params, t0, t1, rtol=rtol, atol=atol, dt0=dt0, max_steps=max_steps)
+            VERN7_METHOD, f, y0, params, t0, t1, rtol=rtol, atol=atol, dt0=dt0, max_steps=max_steps,
+            dtype=dtype)
         return yf, dts, n_acc
 
     f_jit = jax.jit(lambda t, yy, p: f(t, yy, p))
@@ -110,13 +115,15 @@ def replay_vern7_jax(problem, y0, params, dts_padded, remat=False):
 
 
 def make_vern7_frozen_mesh_kernel(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
-                                  max_steps=50000, saveat=None):
+                                  max_steps=50000, saveat=None, precision="float64"):
     """Record once at ``(y0, params0)``; return ``(y0, params) -> y_final`` (both free).
 
     ``saveat`` (validated times, or None): when set, returns ``(y_final, ys[n,k,dim])`` off the
     same frozen mesh via the shared dense machinery (gradsolve/solvers/dense.py), stepping with
-    vern7_advance. Mirrors make_tsit5_frozen_mesh_kernel.
+    vern7_advance. Mirrors make_tsit5_frozen_mesh_kernel, including ``precision="float32"``
+    (float32 device record and float32 replay; the default float64 path is unchanged).
     """
+    dtype = run_dtype(precision)
     y0 = np.asarray(y0, dtype=np.float64)
     params0 = np.asarray(params0, dtype=np.float64)
     if y0.ndim == 1:
@@ -125,14 +132,15 @@ def make_vern7_frozen_mesh_kernel(problem, y0, params0, *, rtol=1e-6, atol=1e-9,
         params0 = params0[None, :]
     _yf, dts_padded, _n = record_vern7(
         problem.f_jax, y0, params0, problem.t0, problem.t1, rtol=rtol, atol=atol,
-        max_steps=max_steps)
-    dts_j = jnp.asarray(dts_padded)
+        max_steps=max_steps, precision=precision)
+    cast = jnp.asarray if dtype is np.float64 else (lambda a: jnp.asarray(a, dtype=jnp.float32))
+    dts_j = cast(dts_padded)
     if saveat is not None:
         from gradsolve.solvers.dense import vmap_saveat
-        ts_j = jnp.asarray(saveat)
+        ts_j = cast(saveat)
         return lambda z, p: vmap_saveat(
-            problem.f_jax, problem.t0, jnp.asarray(z), jnp.asarray(p), dts_j, ts_j, vern7_advance)
-    return lambda z, p: replay_vern7_jax(problem, jnp.asarray(z), jnp.asarray(p), dts_j)
+            problem.f_jax, problem.t0, cast(z), cast(p), dts_j, ts_j, vern7_advance)
+    return lambda z, p: replay_vern7_jax(problem, cast(z), cast(p), dts_j)
 
 
 def make_vern7_frozen_mesh_closure(problem, y0, params0, *, rtol=1e-6, atol=1e-9, max_steps=50000):

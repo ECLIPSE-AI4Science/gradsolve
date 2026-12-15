@@ -182,7 +182,8 @@ def _validate_batch(y0_np, params_np, np_dtype, dim, n_params=None):
 
 
 def _launch(y0_np, params_np, *, t0, t1, rtol, atol, dt0=None, max_steps, record,
-            device="cpu", precision="float64", field_key="robertson", dim=3):
+            device="cpu", precision="float64", field_key="robertson", dim=3,
+            record_mode="host", record_transport="dlpack"):
     """Drive one fused Rosenbrock23 launch over an ensemble (``wp.launch`` path).
 
     Args:
@@ -197,6 +198,11 @@ def _launch(y0_np, params_np, *, t0, t1, rtol, atol, dt0=None, max_steps, record
         precision:  "float64" (default) or "float32".
         field_key:  registered stiff field token (default "robertson").
         dim:        state dimension D (must match the field's registered dim).
+        record_mode: "host" (default: the full ``[max_steps, n]`` record is copied through host
+            numpy) or "device" (the trimmed ``[S, n]`` record, ``S = max(n_acc)``, is handed to
+            JAX by ``warp_ode._record_handoff`` without the full-buffer copy; ``dts`` is then a
+            jax array, or a pinned numpy view for ``record_transport="pinned"``).
+        record_transport: "dlpack" (zero-copy) or "pinned"; used by ``record_mode="device"`` only.
 
     Returns:
         ``(y_final[n, dim], n_acc[n], n_rej[n], status[n], dts)`` where ``status`` is per
@@ -206,6 +212,8 @@ def _launch(y0_np, params_np, *, t0, t1, rtol, atol, dt0=None, max_steps, record
         (the kernel writes the last reached state), mirroring ``warp_ode._launch``.
     """
     _require_warp()
+    if record_mode not in ("host", "device"):
+        raise ValueError(f"record_mode must be 'host' or 'device', got {record_mode!r}")
     if dt0 is None:
         dt0 = 0.0  # sentinel: the kernel estimates a per-trajectory Hairer starting step
     else:
@@ -247,7 +255,13 @@ def _launch(y0_np, params_np, *, t0, t1, rtol, atol, dt0=None, max_steps, record
     rej = n_rej.numpy().astype(np.int64)
     st = status.numpy().astype(np.int64)
     y_final[st != 0] = np.nan  # overflow rows NaN'd by the DRIVER, not the kernel
-    dts = dt_rec.numpy().copy() if record else None
+    if not record:
+        dts = None
+    elif record_mode == "host":
+        dts = dt_rec.numpy().copy()
+    else:
+        from gradsolve.warp import warp_ode
+        dts = warp_ode._record_handoff(dt_rec, acc, device=device, transport=record_transport)
     return y_final, acc, rej, st, dts
 
 

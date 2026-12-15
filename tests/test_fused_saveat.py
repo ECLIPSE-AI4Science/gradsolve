@@ -256,7 +256,8 @@ def test_record_and_saveat_in_one_launch(engine):
 def test_api_routing(engine):
     """The named fused explicit engine runs one launch on a registered field (solver and
     route.actual are the engine name); on an unregistered field it reroutes to the tsit5
-    replay lane with a stated reason; saveat_dense on it raises; and neither engine='auto'
+    replay lane with a stated reason; saveat_dense=True runs on warp_ode (the Tsit5 continuous
+    extension, the default rule) and raises on warp_vern7 (none published); and neither engine='auto'
     with saveat (still the record + replay lane) nor grad_closure changes."""
     problem, y0, params = _lorenz_batch(n=4)
     ts = np.array([0.5, 1.0])
@@ -275,10 +276,16 @@ def test_api_routing(engine):
     assert rr.route.actual == "tsit5_replay"
     assert "engine-does-not-support-problem" in (rr.route.reason or "")
 
-    # saveat_dense on a fused explicit engine has no published interpolant -> raises
-    with pytest.raises(ValueError, match="saveat_dense"):
-        gradsolve.solve(problem, y0, params, engine=engine, saveat=ts, saveat_dense=True,
-                        rtol=tol, atol=tol)
+    # saveat_dense=True: warp_ode has the Tsit5 continuous extension, which is also its default
+    # rule, so the saves are the default ones bitwise; warp_vern7 has no published one -> raises
+    if engine == "warp_ode":
+        on = gradsolve.solve(problem, y0, params, engine=engine, saveat=ts, saveat_dense=True,
+                             rtol=tol, atol=tol)
+        assert np.array_equal(on.y_saved, res.y_saved)
+    else:
+        with pytest.raises(ValueError, match="saveat_dense"):
+            gradsolve.solve(problem, y0, params, engine=engine, saveat=ts, saveat_dense=True,
+                            rtol=tol, atol=tol)
 
     # engine='auto' with saveat is left on the replay lanes on purpose (unchanged)
     auto = gradsolve.solve(problem, y0, params, engine="auto", saveat=ts, rtol=tol, atol=tol)

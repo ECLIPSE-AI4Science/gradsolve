@@ -343,14 +343,15 @@ def _batch(name, n, divergence=0.5, seed=0):
     return y0, params
 
 
+@pytest.mark.parametrize("start_restart", [False, True])
 @pytest.mark.parametrize("name", ["robertson", "hires", "pollu"])
-def test_gradsolve_solve_matches_record_rodas5p(name):
+def test_gradsolve_solve_matches_record_rodas5p(name, start_restart):
     f, D, P, prow, u0, t0, t1 = PROBLEMS[name][:7]
     rtol, atol = 1e-6, 1e-10
     y0, params = _batch(name, 6)
     yr, _dts, na, nr = record_rodas5p(f, y0, params, t0, t1, rtol=rtol, atol=atol,
-                                      recorder="host")
-    h = C.build(f, D, P)
+                                      recorder="host", start_restart=start_restart)
+    h = C.build(f, D, P, start_restart=start_restart)   # the same start on both sides
     r = C.solve(h, y0, params, rtol=rtol, atol=atol, t0=t0, t1=t1)
     assert (r.status == 0).all()
     print(f"\n{name}: accepted {r.accepted_steps.sum()} vs {na.sum()}, rejected "

@@ -127,6 +127,12 @@ def lu_solve_w(W):
     ``lax.custom_linear_solve`` with the same HIGHEST-precision matrix product that ``jnp.linalg.solve`` uses, so
     values and derivatives are those of a per-stage ``jnp.linalg.solve(W, b)`` while W is factored once instead
     of once per stage. Pass it as ``solve_w=lu_solve_w``.
+
+    Measured on the CPU (float64, D = 3 to 32, Robertson and two stiff test fields, eager and jitted, value, reverse
+    mode and forward mode, dt = 0 included): bit-identical to the default. It is not faster there: XLA already merges
+    the eight identical factorisations of the default path into one (one ``getrf`` in the compiled step either way), and
+    the reverse mode of a replay scan was 5 to 12 per cent slower for D <= 16 and 3 to 5 per cent faster at D = 32. So the
+    default stays per-stage until a card measurement says otherwise. ``rodas5p_solve_saveat`` already defaults to it.
     """
     lu_piv = jax.scipy.linalg.lu_factor(jax.lax.stop_gradient(W))
 
@@ -186,20 +192,25 @@ def _rodas5p_stages(f, t, y, dt, p, jac=None, solve_w=None):
     return k
 
 
-def rodas5p_advance(f, t, y, dt, p):
-    """One Rodas5P step (value-only). dt==0 is an exact identity in value and gradient."""
-    k = _rodas5p_stages(f, t, y, dt, p)
+def rodas5p_advance(f, t, y, dt, p, *, solve_w=None):
+    """One Rodas5P step (value-only). dt==0 is an exact identity in value and gradient.
+
+    ``solve_w``: optional ``solve_w(W) -> solve`` as in :func:`rodas5p_stages_and_error`; the default
+    (``None``) solves each stage with ``jnp.linalg.solve``. :func:`lu_solve_w` gives the same values and
+    derivatives bit for bit on the CPU (see the note at :func:`lu_solve_w`)."""
+    k = _rodas5p_stages(f, t, y, dt, p, solve_w=solve_w)
     out = y
     for i in range(_N_STAGES):
         out = out + float(RODAS5P_M[i]) * k[i]
     return out
 
 
-def rodas5p_trial_step(f, t, y, dt, p, k1=None):
+def rodas5p_trial_step(f, t, y, dt, p, k1=None, *, solve_w=None):
     """One Rodas5P trial step -> StepResult(y_next, sum((m_i-mhat_i)k_i), fsal=None). y_next
-    byte-identical to rodas5p_advance. k1 ignored (Rosenbrock is not FSAL)."""
+    byte-identical to rodas5p_advance. k1 ignored (Rosenbrock is not FSAL). ``solve_w`` as in
+    :func:`rodas5p_advance`."""
     del k1
-    k = _rodas5p_stages(f, t, y, dt, p)
+    k = _rodas5p_stages(f, t, y, dt, p, solve_w=solve_w)
     y_next = y
     y_err = jnp.zeros_like(y)
     for i in range(_N_STAGES):
@@ -235,7 +246,7 @@ def rodas5p_dense_eval(coeffs, theta):
     return om * y_l + th * (y_r + om * (d1 + th * (d2 + th * d3)))
 
 
-def rodas5p_stages_and_dense(f, t, y, dt, p):
+def rodas5p_stages_and_dense(f, t, y, dt, p, *, solve_w=None):
     """One Rodas5P step plus its continuous-extension coefficients.
 
     Returns ``(y_next, coeffs)`` with ``coeffs = (y_left, y_right, D1, D2, D3)`` -- the

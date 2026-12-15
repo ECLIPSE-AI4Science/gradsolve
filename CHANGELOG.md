@@ -7,6 +7,71 @@ follows [Keep a Changelog](https://keepachangelog.com/), and the project adheres
 This file records user-facing library changes per release. Releases before 0.2.1 predate the
 public repository; their entries are kept for reference.
 
+## [0.7.0] - 2026-12-15
+
+### Added
+- `gradsolve.solve_sensitivity(problem, y0, params, *, rtol, atol, device=None, tableau="tsit5", saveat=None,
+  outputs="device", split=False)`: the final state and its derivative with respect to the parameters from one fused
+  explicit kernel launch (the state and its sensitivities are integrated as one augmented system, with the step-size
+  controller acting on the state block only). Returns `(y_final, S, attempts, status)`, or the dense forms with `saveat`;
+  `outputs="device"` returns JAX arrays with no host round trip; `split=True` runs one launch per parameter column when
+  the augmented dimension exceeds the register-vector limit.
+- `gradsolve.step_order(problem, y0, params, *, rtol, atol, device=None, tableau="tsit5")` and the opt-in `order=`
+  argument of `solve_sensitivity`: ordering the trajectories by step count before a fused launch puts trajectories of
+  similar cost in the same warp. `step_order` runs one float32 forward launch and returns a stable argsort of the step
+  counts (compute it once per fit and reuse it); `order=<permutation>` or `order="auto"` gathers the inputs by it and
+  returns every per-trajectory output in the caller's order, bitwise equal to the unordered call. The default
+  (`order=None`) is unchanged.
+- `grad_closure` engines `"fused_tangent"` and `"fused_tangent_split"`: the gradient of the final state with respect to
+  the parameters from those forward sensitivities. They are reachable by name only; automatic routing is unchanged.
+- The fused explicit launch accepts device-resident `y0` and `params` (JAX arrays, no host copy) and can return device arrays.
+- `cuda_rodas5p.build(..., source_only=True)` returns the generated program (`.source`, `.key`) without compiling it.
+
+### Changed
+- `solve()` routes a stiff problem with at most 8 states to `cuda_rodas5p` on a CUDA device when the requested `rtol` is
+  `1e-5` or tighter (the fastest fused solver there at matched accuracy). Looser tolerances, larger systems, gradients
+  and the CPU keep their routes, and a right-hand side the CUDA translator cannot handle falls back to them.
+- `solve_sensitivity`, `step_order` and the fused explicit launch take `device=None` by default: the launch runs on the
+  device of JAX inputs, and on the previous default device for NumPy inputs. An explicit `device` that disagrees with the
+  device of JAX inputs now raises `ValueError` instead of being ignored.
+- Adaptive Rodas5P (`record_rodas5p` with either recorder, and `rodas5p_solve_saveat`): when an attempt before a trajectory's
+  first accepted step is non-finite, the next step size is the standard initial-step estimate of Hairer, Norsett and Wanner
+  at the current state, used once per trajectory, instead of the fixed shrink. Keyword `start_restart`: default True for
+  `record_rodas5p`, default False for `rodas5p_solve_saveat` (False reproduces the previous output exactly). Trajectories without such an attempt are unchanged.
+- `cuda_rodas5p.build` takes `start_restart` (default `False`, the generated source is then unchanged). With `True`, a
+  trajectory whose attempt before the first accepted step is not finite gets one restart at the initial-step estimate of
+  Hairer, Norsett and Wanner (Solving ODEs I, II.4); later non-finite attempts keep the bounded shrink. It needs the
+  gradsolve controller, the per-thread layout, no tangents and no record / replay builds. `cuda_rodas5p.solve` given a
+  problem builds with it where supported.
+- Tsit5 save times now use the continuous extension by default; `saveat_dense=False` restores the 0.6.x re-step saves.
+  On the Tsit5 lanes (`warp_ode`, `warp_replay`, `tsit5_replay`, and `solve_sensitivity` with `tableau="tsit5"`) the
+  state at a requested time is the accepted step's order-4 continuous extension (Tsitouras 2011), evaluated from the
+  step's stage vectors, instead of one extra solver step from the step's left node. Saved values therefore change at the
+  scale of the tolerance against 0.6.x; final states, step counts and the recorded mesh do not change. `saveat_dense`
+  of `solve`, `grad_closure` and `solve_sensitivity` now defaults to `None` (each lane's own rule): `True` asks for
+  the continuous extension and is accepted on the Tsit5 lanes and `rodas5p_replay`; `False` re-steps on every lane.
+  The other lanes (`rodas5p_replay` by default, the Verner 7 lanes, `warp_rosenbrock`) are unchanged.
+  On GPUs, results without saves from the fused Tsit5 kernels (`warp_ode`, the `warp_replay` record, `solve_sensitivity`)
+  may also differ from 0.6.x at round-off, because the compiled kernel now carries the continuous extension; accepted and
+  rejected step counts are unchanged.
+
+### Fixed
+- A non-finite explicit trial step now counts as a rejection instead of exhausting `max_steps`. On a field that
+  returns `inf` or `NaN` on an overshooting trial step (for example an exponential that overflows outside the region
+  the solution stays in), the trajectory failed with "exhausted max_steps" although a smaller step would succeed: the
+  device recorder behind `tsit5_replay` and `vern7_replay` stopped at the first such trial, and their host recorders
+  (used below 32 trajectories on the CPU), the fused Warp Tsit5 and Verner 7 kernels (`warp_ode`, `warp_vern7`, the
+  record step of `warp_replay`, `solve_sensitivity`, the `fused_tangent` engines, `step_order`) and the CUDA kernels
+  of `cuda_tsit5` and `cuda_rosenbrock23` grew the step on the NaN error estimate. All of them now shrink the step by
+  the minimum factor 0.2 and continue, as the Rosenbrock and Rodas5P solvers already did; a field that stays non-finite
+  still stops at `max_steps`. Steps with a finite error estimate are unchanged.
+- `grad_closure` with the `fused_tangent` engines on a GPU refuses an augmented system above the register-vector limit
+  with a `ValueError` that names the limit, at construction; before, the error came from inside a host callback.
+- `register_jax_field` and the field and Jacobian translators broadcast operands of different shapes by the NumPy rules.
+  Two operands with the same number of elements but different shapes, such as `(n, 1)` and `(1, n)`, are now broadcast
+  to `(n, n)` instead of being paired element by element, and a right-hand side such as `-(1 + y[2]**2) * y` now
+  translates for the stiff kernels.
+
 ## [0.6.1] - 2026-12-12
 
 ### Added

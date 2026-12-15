@@ -70,6 +70,28 @@ from gradsolve.solvers.tsit5_step import (  # tableau shared with the JAX solver
     _B5,
     _B6,
     _C,
+    _D1C,  # dense-output weights
+    _D1P0,
+    _D1P1,
+    _D1R,
+    _D2C,
+    _D2P0,
+    _D2P1,
+    _D3C,
+    _D3P0,
+    _D3P1,
+    _D4C,
+    _D4R1,
+    _D4R2,
+    _D5C,
+    _D5R1,
+    _D5R2,
+    _D6C,
+    _D6R1,
+    _D6R2,
+    _D7C,
+    _D7R1,
+    _D7R2,
     _E1,
     _E2,
     _E3,
@@ -311,7 +333,7 @@ def field_dim(field_key):
 
 
 @functools.lru_cache(maxsize=None)
-def _make_kernel(field_key, D, precision, vecp_P=None, tableau="tsit5"):
+def _make_kernel(field_key, D, precision, vecp_P=None, tableau="tsit5", n_err=None, dense=True):
     """Build (once, cached) the adaptive explicit kernel for ``(field_key, D, precision)``.
 
     Returns ``(kernel, vecD, wp_scalar, np_dtype)``. The controller body follows
@@ -343,6 +365,13 @@ def _make_kernel(field_key, D, precision, vecp_P=None, tableau="tsit5"):
     only line that differs. ``vecp_P`` is a fourth positional arg with default ``None``:
     the built-ins call ``_make_kernel(field_key, D, precision)`` (3 args), so their
     lru_cache key and kernel are unchanged.
+
+    ``dense`` selects the Tsit5 dense-output rule at the save times: ``True`` (the default)
+    evaluates the accepted step's Tsitouras (2011) order-4 continuous extension from the seven
+    stage vectors in registers; ``False`` re-steps one Tsit5 step from the left node to each
+    save time (six extra field evaluations per save; the 0.6.x rule). ``warp_ode._precision_spec``
+    passes it only when it is ``False``, so the default lru_cache keys are unchanged. The
+    Vern7 body always re-steps and ignores it.
     """
     if tableau not in ("tsit5", "vern7"):
         raise ValueError(
@@ -360,17 +389,44 @@ def _make_kernel(field_key, D, precision, vecp_P=None, tableau="tsit5"):
 
     if tableau == "vern7":
         return _make_vern7_kernel(field_func, vecD, int(D), param_dtype, wp_scalar,
-                                  np_dtype)
+                                  np_dtype, n_err=n_err)
+
+    # Number of leading state components the WRMS error controller sees. ``None`` means D
+    # (every component) and is the byte-identical default. The forward-sensitivity augmented
+    # solve sets ``n_err = D`` on its ``dim = D*(1+P)`` system so the controller stays on the
+    # primal block only and the augmented mesh equals the plain solve's mesh. The kernel body
+    # below uses ``D`` only in the WRMS reduction, so ``D`` is rebound here to the error-norm
+    # length: the kernel source text, and hence its module hash, is then unchanged when
+    # ``n_err`` is None. (``vecD`` already carries the full state dimension.)
+    D = int(D) if n_err is None else int(n_err)
+
+    @wp.func
+    def _tsit5_interp(y: vecD, h: wp_scalar, th: wp_scalar, k1: vecD, k2: vecD, k3: vecD,
+                      k4: vecD, k5: vecD, k6: vecD, k7: vecD) -> vecD:
+        # Dense output: Tsitouras (2011) order-4 continuous extension y + h*sum_i b_i(th) k_i,
+        # evaluated from the accepted step's seven stage vectors already in registers -- no
+        # field evaluation per saved time. Weight polynomials and their association are those
+        # of gradsolve/solvers/tsit5_step.py::tsit5_dense_weights, so the JAX replay twin
+        # agrees to the FMA parity floor (tests/test_fused_saveat.py). th in (0, 1); a save
+        # on the right node (th == 1) is the caller's y5 itself.
+        th2 = th * th
+        b1 = wp_scalar(_D1C) * th * (th - wp_scalar(_D1R)) * (th2 - wp_scalar(_D1P1) * th
+                                                              + wp_scalar(_D1P0))
+        b2 = wp_scalar(_D2C) * th2 * (th2 - wp_scalar(_D2P1) * th + wp_scalar(_D2P0))
+        b3 = wp_scalar(_D3C) * th2 * (th2 - wp_scalar(_D3P1) * th + wp_scalar(_D3P0))
+        b4 = wp_scalar(_D4C) * (th - wp_scalar(_D4R1)) * (th - wp_scalar(_D4R2)) * th2
+        b5 = wp_scalar(_D5C) * (th - wp_scalar(_D5R1)) * (th - wp_scalar(_D5R2)) * th2
+        b6 = wp_scalar(_D6C) * (th - wp_scalar(_D6R1)) * (th - wp_scalar(_D6R2)) * th2
+        b7 = wp_scalar(_D7C) * (th - wp_scalar(_D7R1)) * (th - wp_scalar(_D7R2)) * th2
+        return y + h * (b1 * k1 + b2 * k2 + b3 * k3 + b4 * k4 + b5 * k5 + b6 * k6 + b7 * k7)
 
     @wp.func
     def _tsit5_restep(t: wp_scalar, y: vecD, h: wp_scalar,
                       p: param_dtype, k1: vecD) -> vecD:
-        # Dense output: one Tsit5 step of size h from the left node (t, y), reusing the
-        # FSAL seed k1 = field_func(t, y, p) already in a register. Duplicate of the stage
-        # block at lines 391-406 minus k7/e (only y5 is needed); the mesh-point parity test
-        # catches drift between this copy and the main step. A save exactly at a mesh node
-        # passes h == the accepted step and recomputes y5 with identical arithmetic, so it is
-        # bit-identical to the step's y5.
+        # Re-step dense output (dense=False; the 0.6.x saves): one Tsit5 step of size h from
+        # the left node (t, y), reusing the FSAL seed k1 = field_func(t, y, p) already in a
+        # register. Duplicate of the main stage block minus k7/e (only y5 is needed); the
+        # mesh-point parity test catches drift between this copy and the main step.
         k2 = field_func(t + wp_scalar(_C2) * h,
                         y + h * (wp_scalar(_A21) * k1), p)
         k3 = field_func(t + wp_scalar(_C3) * h,
@@ -387,6 +443,27 @@ def _make_kernel(field_key, D, precision, vecp_P=None, tableau="tsit5"):
                                  + wp_scalar(_A65) * k5), p)
         return y + h * (wp_scalar(_B1) * k1 + wp_scalar(_B2) * k2 + wp_scalar(_B3) * k3
                         + wp_scalar(_B4) * k4 + wp_scalar(_B5) * k5 + wp_scalar(_B6) * k6)
+
+    # The two dense-output rules share one signature so the kernel body below is the same text
+    # for both; which one it calls is fixed when the kernel is built (``dense``). ds is the
+    # save time minus the left node, ts[si] - t.
+    @wp.func
+    def _save_interp(t: wp_scalar, y: vecD, y5: vecD, h: wp_scalar, ds: wp_scalar,
+                     p: param_dtype, k1: vecD, k2: vecD, k3: vecD, k4: vecD, k5: vecD,
+                     k6: vecD, k7: vecD) -> vecD:
+        th = ds / h
+        r = y5
+        if th < wp_scalar(1.0):
+            r = _tsit5_interp(y, h, th, k1, k2, k3, k4, k5, k6, k7)
+        return r
+
+    @wp.func
+    def _save_restep(t: wp_scalar, y: vecD, y5: vecD, h: wp_scalar, ds: wp_scalar,
+                     p: param_dtype, k1: vecD, k2: vecD, k3: vecD, k4: vecD, k5: vecD,
+                     k6: vecD, k7: vecD) -> vecD:
+        return _tsit5_restep(t, y, ds, p, k1)
+
+    _dense_save = _save_interp if dense else _save_restep
 
     @wp.kernel
     def _tsit5_adaptive_general(
@@ -452,12 +529,20 @@ def _make_kernel(field_key, D, precision, vecp_P=None, tableau="tsit5"):
                 comp = e[i] / sc
                 ssum = ssum + comp * comp
             err = wp.sqrt(ssum / wp_scalar(D))
-            if err <= wp_scalar(1.0):
-                # Dense output: drain every save time in (t, t+h] by re-stepping from the
-                # left node (t, y) with the same method (dense.py's bracket-and-re-step),
-                # BEFORE t and y advance. Reads only (t, y, k1); writes only ys.
+            # A non-finite trial (err or y5; an overflow on a too-large step) is a rejection that
+            # shrinks the step by FAC_MIN = 0.2, the device recorder's rule. Without it a NaN err
+            # reaches the controller as max(NaN, 1e-10) = 1e-10 and the step GROWS. Finite trials
+            # take the unchanged accept test and controller below.
+            fin = wp.isfinite(err) and wp.isfinite(y5)
+            if err <= wp_scalar(1.0) and fin:
+                # Dense output: drain every save time in (t, t+h] BEFORE t and y advance,
+                # by the rule fixed at build time (_dense_save): the continuous extension from
+                # the seven stage vectors in registers (a save on the right node is y5 itself;
+                # dense.py's Tsit5 dense lane is the twin), or a re-step from the left node
+                # (dense.py's bracket-and-re-step). Writes only ys.
                 while si < n_save and ts[si] <= t + h:
-                    ys[si, j] = _tsit5_restep(t, y, ts[si] - t, p, k1)
+                    ys[si, j] = _dense_save(t, y, y5, h, ts[si] - t, p,
+                                            k1, k2, k3, k4, k5, k6, k7)
                     si = si + 1
                 t = t + h
                 y = y5
@@ -467,9 +552,12 @@ def _make_kernel(field_key, D, precision, vecp_P=None, tableau="tsit5"):
                 acc = acc + 1
             else:
                 rej = rej + 1
-            # I-controller update after BOTH accept and reject.
-            fac = wp_scalar(0.9) * wp.pow(wp.max(err, wp_scalar(1e-10)), wp_scalar(-0.2))
-            dt = h * wp.clamp(fac, wp_scalar(0.2), wp_scalar(5.0))
+            # I-controller update after BOTH accept and reject (finite trials).
+            if fin:
+                fac = wp_scalar(0.9) * wp.pow(wp.max(err, wp_scalar(1e-10)), wp_scalar(-0.2))
+                dt = h * wp.clamp(fac, wp_scalar(0.2), wp_scalar(5.0))
+            else:
+                dt = h * wp_scalar(0.2)
         # Dense output: any save time at or past the final accumulated time resolves to the
         # final state (dense.py's rule; ts[-1] == t1 gives ys[-1] == y_final bitwise).
         while si < n_save:
@@ -486,7 +574,7 @@ def _make_kernel(field_key, D, precision, vecp_P=None, tableau="tsit5"):
     return _tsit5_adaptive_general, vecD, wp_scalar, np_dtype
 
 
-def _make_vern7_kernel(field_func, vecD, D, param_dtype, wp_scalar, np_dtype):
+def _make_vern7_kernel(field_func, vecD, D, param_dtype, wp_scalar, np_dtype, n_err=None):
     """The Verner 7(6) body of :func:`_make_kernel` (tableau=="vern7"); same signature and
     return tuple as the Tsit5 body.
 
@@ -502,7 +590,15 @@ def _make_vern7_kernel(field_func, vecD, D, param_dtype, wp_scalar, np_dtype):
     Everything else — the conf layout, the WRMS loop over D, the record write ``dt_rec[acc, j] =
     h``, the status codes — matches the Tsit5 body. Parity with
     ``method.record_adaptive(VERN7_METHOD, ...)`` on the accept/reject sequence is bit-exact;
-    value parity floors at the same ~1e-9 FMA contract the Tsit5 body documents."""
+    value parity floors at the same ~1e-9 FMA contract the Tsit5 body documents.
+
+    ``n_err`` (default ``None`` -> D) is the number of leading state components the WRMS
+    controller sees; see :func:`_make_kernel`. With ``None`` the generated source is
+    byte-for-byte today's Vern7 kernel."""
+
+    # ``D`` is used below only in the WRMS reduction: rebind it to the error-norm length so the
+    # kernel source text is unchanged when ``n_err`` is None.
+    D = int(D) if n_err is None else int(n_err)
 
     @wp.func
     def _vern7_restep(t: wp_scalar, y: vecD, h: wp_scalar,
@@ -662,7 +758,10 @@ def _make_vern7_kernel(field_func, vecD, D, param_dtype, wp_scalar, np_dtype):
                 comp = e[i] / sc
                 ssum = ssum + comp * comp
             err = wp.sqrt(ssum / wp_scalar(D))
-            if err <= wp_scalar(1.0):
+            # Non-finite trial (err or y7): a rejection that shrinks by FAC_MIN = 0.2 (see the
+            # Tsit5 body); finite trials are unchanged.
+            fin = wp.isfinite(err) and wp.isfinite(y7)
+            if err <= wp_scalar(1.0) and fin:
                 # Dense output: drain every save time in (t, t+h] by re-stepping from the
                 # left node (t, y) with the same method, BEFORE t and y advance. Reads only
                 # (t, y, k0); writes only ys.
@@ -678,9 +777,12 @@ def _make_vern7_kernel(field_func, vecD, D, param_dtype, wp_scalar, np_dtype):
             else:
                 rej = rej + 1
             # I-controller update after BOTH accept and reject; exponent -1/(error_order+1).
-            fac = wp_scalar(0.9) * wp.pow(wp.max(err, wp_scalar(1e-10)),
-                                          wp_scalar(-1.0 / 7.0))
-            dt = h * wp.clamp(fac, wp_scalar(0.2), wp_scalar(5.0))
+            if fin:
+                fac = wp_scalar(0.9) * wp.pow(wp.max(err, wp_scalar(1e-10)),
+                                              wp_scalar(-1.0 / 7.0))
+                dt = h * wp.clamp(fac, wp_scalar(0.2), wp_scalar(5.0))
+            else:
+                dt = h * wp_scalar(0.2)
         # Dense output: any save time at or past the final accumulated time resolves to the
         # final state (dense.py's rule; ts[-1] == t1 gives ys[-1] == y_final bitwise).
         while si < n_save:
