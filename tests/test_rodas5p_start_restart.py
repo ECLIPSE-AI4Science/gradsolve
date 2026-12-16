@@ -222,9 +222,11 @@ def test_start_restart_false_reproduces_previous_output_bitwise(recorder, k2, rt
         robertson, Y0_ROB[None], _p(k2)[None], 0.0, 1e4, rtol=rtol, atol=1e-3 * rtol, recorder=recorder,
         start_restart=False)
     assert (int(n_acc[0]), int(n_rej[0])) == (pin["n_acc"], pin["n_rej"])
-    assert float(dts[0, 0]) == pin["first_dt"]
+    # the first step is pinned to 1e-14 relative: its last bits depend on the NumPy version on some platforms
+    # (macOS arm64 with NumPy 1.x)
+    np.testing.assert_allclose(float(dts[0, 0]), pin["first_dt"], rtol=1e-14, atol=0.0)
     if recorder == "jax" or "y_host" in pin:
-        # step counts and the first step are exact; the final state is pinned to 1e-12 relative, because its last bits differ
+        # step counts are exact; the final state is pinned to 1e-12 relative, because its last bits differ
         # between platforms (the bitwise comparison with the previous code ran both trees on one machine)
         np.testing.assert_allclose(yf[0], pin["y_jax" if recorder == "jax" else "y_host"], rtol=1e-12, atol=0.0)
 
